@@ -150,6 +150,7 @@ export function useDispute(id) {
 
 // ---- Payments ----
 export const useMethods = () => q(k.methods, '/payments/methods');
+export const useStripeConfig = () => q(['payments', 'stripe', 'config'], '/payments/stripe/config', { staleTime: 5 * 60_000 });
 export const useInvoices = () => q(k.invoices, '/payments/invoices');
 export const useInvoiceForRequest = (id) => q(['invoices', 'request', id], `/payments/invoices/request/${id}`, {
   enabled: !!id,

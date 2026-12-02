@@ -34,9 +34,10 @@ import {
   useRequests, useRequest, useTimeline, useCandidates, useQuotes,
   useEstimate, useCreateRequest, useCancelRequest, useSelectProvider,
   useConfirmProvider, usePassProvider,
-  useApproveQuote, useDispute, useMethods, useInvoiceForRequest,
+  useApproveQuote, useDispute, useMethods, useStripeConfig, useInvoiceForRequest,
   useAddCard, usePay, useConfirmCash, useBookings, useUnreadCount, useSos, useReviews, k
 } from '../../api/hooks.js';
+import StripePaymentBox from './StripePaymentBox.jsx';
 import { get, post, put, uploadFile, fileUrl } from '../../api/http.js';
 import { fmtDateTime } from '../../i18n/format.js';
 
@@ -3294,15 +3295,21 @@ export function C14({ params }) {
   const c = useColors();
   const { req, reqId } = useActiveRequest(params);
   const { data: invoice, refetch: refetchInvoice } = useInvoiceForRequest(reqId);
+  const { data: stripeCfg } = useStripeConfig();
   const payMut = usePay(invoice?.id);
 
-  const methodType = 'Cash';
+  const [methodType, setMethodType] = useState(params?.method === 'Stripe' ? 'Stripe' : 'Cash');
   const [err, setErr] = useState('');
 
   useEffect(() => {
     if (reqId) refetchInvoice?.();
   }, [reqId]);
 
+  useEffect(() => {
+    if (params?.method === 'Stripe') setMethodType('Stripe');
+  }, [params?.method]);
+
+  const stripeEnabled = stripeCfg?.enabled !== false;
   const totalMinor = invoice?.totalMinor ?? req?.quoteMinor ?? req?.estimateMinor ?? 0;
   const isPaid = invoice?.status === 'Paid';
 
@@ -3343,13 +3350,23 @@ export function C14({ params }) {
       subAr: 'ادفع نقداً بعد انتهاء الخدمة',
     },
     {
+      id: 'Stripe',
+      locked: !stripeEnabled,
+      icon: '💠',
+      badge: 'Stripe',
+      titleEn: 'Pay with Stripe (Visa / Mastercard / Link)',
+      titleAr: 'الدفع عبر Stripe (فيزا / ماستركارد / Link)',
+      subEn: 'Instant encrypted checkout via Stripe',
+      subAr: 'سداد إلكتروني فوري ومؤمن عبر بوابة Stripe',
+    },
+    {
       id: 'Card',
       locked: true,
       icon: '💳',
-      titleEn: 'Credit / Debit Card (Meza / Visa / MC)',
-      titleAr: 'بطاقة بنكية (ميزة / فيزا / ماستركارد)',
-      subEn: 'Locked — Cash payment only',
-      subAr: 'مقفول حالياً — الدفع النقدي فقط متاح',
+      titleEn: 'Saved Bank Card (Direct Vault)',
+      titleAr: 'بطاقة بنكية محفوظة مباشرة',
+      subEn: 'Locked — use Cash or Stripe above',
+      subAr: 'مقفول حالياً — استخدم الكاش أو Stripe أعلاه',
     },
     {
       id: 'ApplePay',
@@ -3357,8 +3374,8 @@ export function C14({ params }) {
       icon: '',
       titleEn: 'Apple Pay / Digital Wallet',
       titleAr: 'آبل باي / محفظة رقمية',
-      subEn: 'Locked — Cash payment only',
-      subAr: 'مقفول حالياً — الدفع النقدي فقط متاح',
+      subEn: 'Locked — use Cash or Stripe above',
+      subAr: 'مقفول حالياً — استخدم الكاش أو Stripe أعلاه',
     },
   ];
 
@@ -3412,6 +3429,9 @@ export function C14({ params }) {
                       key={opt.id}
                       type="button"
                       disabled={opt.locked}
+                      onClick={() => {
+                        if (!opt.locked) setMethodType(opt.id);
+                      }}
                       data-testid={`payment-option-${opt.id}`}
                       className={`w-full p-3 rounded-xl text-start flex items-center justify-between transition-all ${
                         opt.locked ? 'opacity-60 cursor-not-allowed select-none' : ''
@@ -3426,6 +3446,14 @@ export function C14({ params }) {
                         <div>
                           <div className="text-xs font-bold flex items-center gap-1.5" style={{ color: opt.locked ? c.text2 : c.text }}>
                             <span>{t(opt.titleEn, opt.titleAr)}</span>
+                            {opt.badge && !opt.locked && (
+                              <span
+                                className="text-[10px] font-mono font-extrabold px-1.5 py-0.5 rounded"
+                                style={{ backgroundColor: c.accentBg, color: c.accent }}
+                              >
+                                {opt.badge}
+                              </span>
+                            )}
                           </div>
                           <div className="text-[11px]" style={{ color: opt.locked ? c.text3 : c.text2 }}>
                             {t(opt.subEn, opt.subAr)}
@@ -3450,6 +3478,17 @@ export function C14({ params }) {
                   );
                 })}
               </div>
+
+              {methodType === 'Stripe' && !stripeEnabled && (
+                <div className="mt-3">
+                  <Banner
+                    tone="warning"
+                    title={t('Stripe Not Configured', 'بوابة Stripe غير مفعلة')}
+                    subtitle={t('Please choose Cash payment.', 'يرجى اختيار الدفع النقدي (كاش).')}
+                  />
+                </div>
+              )}
+
               <div
                 className="mt-3 pt-2.5 border-t flex items-center gap-2 text-[11px]"
                 style={{ borderColor: c.border, color: c.text3 }}
@@ -3457,18 +3496,33 @@ export function C14({ params }) {
                 <Lock size={12} className="shrink-0" />
                 <span>
                   {t(
-                    'Electronic payment methods are currently locked. Cash payment is active.',
-                    'وسائل الدفع الإلكتروني مقفولة حالياً — الدفع النقدي (كاش) فقط هو المفعل.'
+                    'Cash and Stripe are active. Direct card vault and Apple Pay remain locked.',
+                    'الدفع متاح نقداً (كاش) أو عبر Stripe — حفظ البطاقات المباشر والمحافظ الأخرى مقفولة.'
                   )}
                 </span>
               </div>
             </Card>
 
-            <PrimaryButton testId="screen-primary" onClick={handlePayNow} disabled={payMut.isPending}>
-              {payMut.isPending
-                ? t('Processing Payment...', 'جارٍ معالجة الدفع...')
-                : `${t('Confirm & Pay Cash', 'تأكيد وسداد نقداً')} ${egp(totalMinor, isAr)}`}
-            </PrimaryButton>
+            {methodType === 'Stripe' && stripeEnabled ? (
+              <Card>
+                <StripePaymentBox
+                  invoiceId={invoice?.id}
+                  reqId={reqId}
+                  totalMinor={totalMinor}
+                  colors={c}
+                  onSettled={() => {
+                    refetchInvoice?.();
+                    go('C15', { id: reqId, invoiceId: invoice?.id });
+                  }}
+                />
+              </Card>
+            ) : (
+              <PrimaryButton testId="screen-primary" onClick={handlePayNow} disabled={payMut.isPending}>
+                {payMut.isPending
+                  ? t('Processing Payment...', 'جارٍ معالجة الدفع...')
+                  : `${t('Confirm & Pay Cash', 'تأكيد وسداد نقداً')} ${egp(totalMinor, isAr)}`}
+              </PrimaryButton>
+            )}
           </>
         )}
       </div>
@@ -3638,16 +3692,33 @@ export function C34({ params }) {
           </div>
         </Card>
 
+        <Card>
+          <div className="flex items-center justify-between" data-testid="payment-active-Stripe">
+            <div className="flex items-center gap-3">
+              <span className="text-2xl">💠</span>
+              <div>
+                <div className="text-sm font-bold" style={{ color: c.text }}>
+                  {t('Stripe Checkout (Visa / Mastercard / Link)', 'بوابة Stripe (فيزا / ماستركارد / Link)')}
+                </div>
+                <div className="text-xs" style={{ color: c.text2 }}>
+                  {t('Encrypted online payment available at checkout', 'سداد إلكتروني مشفر متاح عند إصدار الفاتورة')}
+                </div>
+              </div>
+            </div>
+            <StatusBadge status="Active" />
+          </div>
+        </Card>
+
         <Card className="opacity-60 select-none">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-3">
               <span className="text-2xl">💳</span>
               <div>
                 <div className="text-sm font-bold" style={{ color: c.text2 }}>
-                  {t('Credit / Debit Card (Meza / Visa / MC)', 'بطاقة بنكية (ميزة / فيزا / ماستركارد)')}
+                  {t('Credit / Debit Card (Direct Vault)', 'بطاقة بنكية محفوظة مباشرة')}
                 </div>
                 <div className="text-xs" style={{ color: c.text3 }}>
-                  {t('Locked — Cash payment only', 'مقفول حالياً — الدفع النقدي فقط متاح')}
+                  {t('Locked — pay via Cash or Stripe', 'مقفول حالياً — استخدم الكاش أو Stripe')}
                 </div>
               </div>
             </div>
@@ -3671,7 +3742,7 @@ export function C34({ params }) {
                   {t('Apple Pay / Digital Wallet', 'آبل باي / محفظة رقمية')}
                 </div>
                 <div className="text-xs" style={{ color: c.text3 }}>
-                  {t('Locked — Cash payment only', 'مقفول حالياً — الدفع النقدي فقط متاح')}
+                  {t('Locked — pay via Cash or Stripe', 'مقفول حالياً — استخدم الكاش أو Stripe')}
                 </div>
               </div>
             </div>
@@ -3718,11 +3789,16 @@ export function C34({ params }) {
             </PrimaryButton>
           )}
           {hasCheckoutContext && !isPaid && invoice && (
-            <PrimaryButton testId="screen-primary" onClick={handlePayNow} disabled={payMut.isPending}>
-              {payMut.isPending
-                ? t('Processing Payment...', 'جارٍ معالجة الدفع...')
-                : `${t('Pay Cash Now', 'ادفع نقداً الآن')} (${egp(totalMinor, isAr)})`}
-            </PrimaryButton>
+            <>
+              <PrimaryButton testId="screen-primary" onClick={() => go('C14', { id: reqId, method: 'Stripe' })}>
+                {`${t('Pay with Stripe', 'ادفع عبر Stripe')} (${egp(totalMinor, isAr)})`}
+              </PrimaryButton>
+              <SecondaryButton onClick={handlePayNow} disabled={payMut.isPending}>
+                {payMut.isPending
+                  ? t('Processing Payment...', 'جارٍ معالجة الدفع...')
+                  : `${t('Pay Cash Now', 'ادفع نقداً الآن')} (${egp(totalMinor, isAr)})`}
+              </SecondaryButton>
+            </>
           )}
           <button
             type="button"
@@ -3751,12 +3827,15 @@ export function C35({ params }) {
       <div className="px-4 pt-6 space-y-4">
         <Banner
           tone="danger"
-          title={t('Electronic Payment Unavailable', 'الدفع الإلكتروني مقفول حالياً')}
-          subtitle={params?.failureReason || t('Non-cash payment methods are locked. Please complete your payment via Cash.', 'وسائل الدفع غير النقدية مقفولة حالياً. يرجى إتمام السداد نقداً (كاش).')}
+          title={t('Payment Not Completed', 'لم تكتمل عملية الدفع')}
+          subtitle={params?.failureReason || t('Please retry via Stripe or complete your payment via Cash.', 'يرجى إعادة المحاولة عبر بوابة Stripe أو إتمام السداد نقداً (كاش).')}
         />
-        <PrimaryButton onClick={() => go('C14', params)}>
-          {t('Pay with Cash', 'الدفع نقداً (كاش)')}
+        <PrimaryButton onClick={() => go('C14', { ...params, method: 'Stripe' })}>
+          {t('Retry with Stripe', 'إعادة المحاولة عبر Stripe')}
         </PrimaryButton>
+        <SecondaryButton onClick={() => go('C14', { ...params, method: 'Cash' })}>
+          {t('Pay with Cash', 'الدفع نقداً (كاش)')}
+        </SecondaryButton>
       </div>
     </div>
   );
@@ -3769,14 +3848,43 @@ export function C15({ params }) {
   const { t, isAr } = usePrefs();
   const { go, back } = useNav();
   const c = useColors();
+  const qc = useQueryClient();
   const { req, reqId } = useActiveRequest(params);
   const { data: invoice, refetch } = useInvoiceForRequest(reqId);
   const confirmCashMut = useConfirmCash(invoice?.id);
   const [cashConfirmed, setCashConfirmed] = useState(false);
+  const [stripeVerifying, setStripeVerifying] = useState(false);
 
   useEffect(() => {
     if (reqId) refetch?.();
   }, [reqId]);
+
+  const stripeSessionId = params?.stripe_session_id || null;
+  const stripeIntentId = params?.payment_intent || null;
+  const targetInvoiceId = params?.invoiceId || invoice?.id || null;
+
+  useEffect(() => {
+    let active = true;
+    if (!targetInvoiceId || (!stripeSessionId && !stripeIntentId)) return undefined;
+    setStripeVerifying(true);
+    post(`/payments/invoices/${targetInvoiceId}/stripe/confirm`, {
+      checkoutSessionId: stripeSessionId,
+      paymentIntentId: stripeIntentId,
+    })
+      .then(async () => {
+        if (!active) return;
+        await qc.invalidateQueries({ queryKey: k.invoices });
+        if (reqId) await qc.invalidateQueries({ queryKey: ['invoices', 'request', reqId] });
+        await refetch?.();
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setStripeVerifying(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [targetInvoiceId, stripeSessionId, stripeIntentId]);
 
   const total = invoice?.totalMinor ?? req?.quoteMinor ?? req?.estimateMinor ?? 0;
   const fee = invoice?.serviceFeeMinor ?? 0;
@@ -3819,6 +3927,14 @@ export function C15({ params }) {
               <span style={{ color: c.text2 }}>{t('Request Code', 'رقم الطلب')}</span>
               <span className="font-mono font-bold" style={{ color: c.text }}>{req?.code || '—'}</span>
             </div>
+            {invoice?.method && (
+              <div className="flex justify-between">
+                <span style={{ color: c.text2 }}>{t('Payment Method', 'وسيلة الدفع')}</span>
+                <span className="font-bold" data-testid="receipt-payment-method" style={{ color: c.text }}>
+                  {formatLabel(invoice.method, isAr)}
+                </span>
+              </div>
+            )}
             <div className="flex justify-between">
               <span style={{ color: c.text2 }}>{t('Service Charges', 'تكلفة الخدمة')}</span>
               <span className="font-semibold" style={{ color: c.text }}>{egp(subtotal, isAr)}</span>
@@ -3835,14 +3951,28 @@ export function C15({ params }) {
           </div>
         </Card>
 
-        {!isPaid && (
+        {stripeVerifying && !isPaid && (
+          <Banner
+            tone="info"
+            title={t('Verifying Stripe payment...', 'جارٍ التحقق من سداد Stripe...')}
+          />
+        )}
+
+        {!isPaid && !stripeVerifying && (
           <SecondaryButton onClick={handleConfirmCash} disabled={confirmCashMut.isPending}>
             {confirmCashMut.isPending ? t('Confirming...', 'جارٍ التأكيد...') : t('Confirm Cash Handed to Provider', 'تأكيد تسليم المبلغ نقداً لمقدم الخدمة')}
           </SecondaryButton>
         )}
 
         {isPaid && (
-          <Banner tone="success" title={t('Payment settled', 'تم سداد الفاتورة بنجاح')} />
+          <Banner
+            tone="success"
+            title={
+              invoice?.method === 'Stripe'
+                ? t('Paid securely via Stripe', 'تم سداد الفاتورة بنجاح عبر Stripe')
+                : t('Payment settled', 'تم سداد الفاتورة بنجاح')
+            }
+          />
         )}
 
         <PrimaryButton testId="screen-primary" onClick={() => go('C16', { id: reqId, providerId: req?.assignedProviderId })}>

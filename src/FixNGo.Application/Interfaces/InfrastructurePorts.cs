@@ -36,6 +36,50 @@ public interface IPaymentGateway
     Task<(bool Success, string? TransactionId, string? FailureReason)> ChargeAsync(string token, long amountMinor, string idempotencyKey, CancellationToken ct = default);
 }
 
+public sealed record StripeGatewayIntentResult(
+    string PaymentIntentId,
+    string ClientSecret,
+    string Status,
+    long AmountMinor,
+    string Currency);
+
+public sealed record StripeGatewaySessionResult(string SessionId, string Url);
+
+public sealed record StripeGatewayVerificationResult(
+    bool Succeeded,
+    string Status,
+    string TransactionId,
+    Guid? InvoiceId,
+    long AmountMinor,
+    string? FailureReason);
+
+/// <summary>Live Stripe PaymentIntents, Hosted Checkout Sessions, and Webhook HMAC verification.</summary>
+public interface IStripeCheckoutGateway
+{
+    bool IsConfigured { get; }
+    string PublishableKey { get; }
+    string Currency { get; }
+    Task<StripeGatewayIntentResult> CreatePaymentIntentAsync(
+        Guid invoiceId,
+        string invoiceNumber,
+        Guid customerId,
+        string? customerEmail,
+        long amountMinor,
+        CancellationToken ct = default);
+    Task<StripeGatewaySessionResult> CreateCheckoutSessionAsync(
+        Guid invoiceId,
+        string invoiceNumber,
+        Guid? requestId,
+        Guid customerId,
+        string? customerEmail,
+        long amountMinor,
+        string returnBaseUrl,
+        CancellationToken ct = default);
+    Task<StripeGatewayVerificationResult> VerifyPaymentIntentAsync(string paymentIntentId, CancellationToken ct = default);
+    Task<StripeGatewayVerificationResult> VerifyCheckoutSessionAsync(string sessionId, CancellationToken ct = default);
+    StripeGatewayVerificationResult ParseVerifiedWebhookEvent(string rawJson, string signatureHeader);
+}
+
 /// <summary>Local file store with validation; files are served only via authorised endpoints.</summary>
 public interface IFileStore
 {

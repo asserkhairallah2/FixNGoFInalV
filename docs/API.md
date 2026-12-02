@@ -142,6 +142,11 @@ For the exact per-role allow/deny matrix, see `docs/evidence/test-output/authz-m
 | POST | `/api/v1/payments/invoices/request/{requestId}/ensure` | ensure | Bearer |
 | POST | `/api/v1/payments/invoices/{id}/pay` | pay | Bearer |
 | POST | `/api/v1/payments/invoices/{id}/confirm-cash` | confirm-cash | Bearer |
+| GET | `/api/v1/payments/stripe/config` | config | Bearer |
+| POST | `/api/v1/payments/invoices/{id}/stripe/intent` | intent | Bearer |
+| POST | `/api/v1/payments/invoices/{id}/stripe/checkout-session` | checkout-session | Bearer |
+| POST | `/api/v1/payments/invoices/{id}/stripe/confirm` | confirm | Bearer |
+| POST | `/api/v1/payments/stripe/webhook` | webhook | Bearer |
 | GET | `/api/v1/payments/wallet` | wallet | Bearer |
 | GET | `/api/v1/payments/earnings` | earnings | Bearer |
 | GET | `/api/v1/payments/banks` | banks | Bearer |

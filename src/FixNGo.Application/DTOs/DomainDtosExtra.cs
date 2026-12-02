@@ -32,3 +32,17 @@ public sealed record EarningsDto(long AvailableMinor, long LifetimeMinor, int Co
 // ---- Legal / FAQ ----
 public sealed record FaqDto(Guid Id, string QuestionEn, string QuestionAr, string AnswerEn, string AnswerAr);
 public sealed record LegalDto(string Key, int Version, string TitleEn, string TitleAr, string BodyEn, string BodyAr, DateTime UpdatedAt);
+
+// ---- Stripe checkout & payment element ----
+public sealed record StripeConfigDto(bool Enabled, string PublishableKey, string Currency);
+public sealed record StripePaymentIntentDto(
+    string PaymentIntentId,
+    string ClientSecret,
+    string PublishableKey,
+    long AmountMinor,
+    string Currency,
+    Guid InvoiceId,
+    string InvoiceNumber);
+public sealed record StripeCheckoutSessionRequest(string? ReturnBaseUrl = null);
+public sealed record StripeCheckoutSessionDto(string SessionId, string Url, Guid InvoiceId);
+public sealed record StripeConfirmRequest(string? PaymentIntentId = null, string? CheckoutSessionId = null);

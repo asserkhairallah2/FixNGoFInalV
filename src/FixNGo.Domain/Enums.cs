@@ -29,7 +29,7 @@ public enum OfferStatus { Pending, Accepted, Declined, Expired, Withdrawn }
 public enum QuoteStatus { Pending, Approved, Disputed, Revised, Rejected }
 
 /// <summary>Customer-selected payment method.</summary>
-public enum PaymentMethodType { Cash, Card, ApplePay }
+public enum PaymentMethodType { Cash, Card, ApplePay, Stripe }
 
 /// <summary>Payment transaction status (append-only audit records).</summary>
 public enum PaymentStatus { Pending, Succeeded, Failed, Refunded }

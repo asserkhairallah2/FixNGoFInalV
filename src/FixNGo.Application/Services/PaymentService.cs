@@ -9,7 +9,12 @@ namespace FixNGo.Application.Services;
 
 /// <summary>Cards, charges, invoices, append-only wallet ledger, bank accounts and withdrawals.</summary>
 public sealed class PaymentService(
-    IAppDbContext db, IClock clock, IPaymentGateway gateway, INotifier notifier, SettingsService settings) : IPaymentService
+    IAppDbContext db,
+    IClock clock,
+    IPaymentGateway gateway,
+    INotifier notifier,
+    SettingsService settings,
+    IStripeCheckoutGateway? stripe = null) : IPaymentService
 {
     // ---- Payment methods ----
     public async Task<IReadOnlyList<PaymentMethodDto>> MethodsAsync(Guid userId, CancellationToken ct = default) =>
@@ -299,6 +304,275 @@ public sealed class PaymentService(
         await NotifyInvoiceCounterpartAsync(inv, NotificationType.CashConfirmed, "Cash payment confirmed",
             $"Customer confirmed cash payment for {inv.Number}.", ct);
         return Mappings.Invoice(inv);
+    }
+
+    // ---- Stripe Payment Element, Hosted Checkout & Webhook ----
+    public StripeConfigDto GetStripeConfig() =>
+        new(stripe?.IsConfigured == true, stripe?.PublishableKey ?? string.Empty, stripe?.Currency ?? "egp");
+
+    public async Task<StripePaymentIntentDto> CreateStripeIntentAsync(Guid userId, Guid invoiceId, CancellationToken ct = default)
+    {
+        if (stripe is not { IsConfigured: true })
+            throw new DomainException("stripe.not_configured", "Stripe payment gateway is not configured.");
+
+        var inv = await db.Invoices.FirstOrDefaultAsync(i => i.Id == invoiceId, ct)
+            ?? throw new DomainException("payment.invoice_not_found", "Invoice not found.");
+        if (inv.CustomerId != userId)
+            throw new DomainException("auth.forbidden", "This invoice is not yours.");
+        if (inv.Status == InvoiceStatus.Paid)
+            throw new DomainException("payment.already_paid", "Invoice is already paid.");
+
+        var customerEmail = await db.Users.Where(u => u.Id == userId).Select(u => u.Email).FirstOrDefaultAsync(ct);
+        var chargeMinor = Math.Max(inv.TotalMinor, 3000L);
+
+        var intent = await stripe.CreatePaymentIntentAsync(inv.Id, inv.Number, userId, customerEmail, chargeMinor, ct);
+
+        var pending = await db.Payments.FirstOrDefaultAsync(
+            p => (p.RequestId == inv.RequestId && inv.RequestId != null || p.BookingId == inv.BookingId && inv.BookingId != null)
+                 && p.PayerId == userId
+                 && p.Method == PaymentMethodType.Stripe
+                 && p.Status == PaymentStatus.Pending,
+            ct);
+
+        if (pending is null)
+        {
+            pending = new Payment
+            {
+                RequestId = inv.RequestId,
+                BookingId = inv.BookingId,
+                PayerId = userId,
+                Method = PaymentMethodType.Stripe,
+                MethodReference = "stripe_elements",
+                AmountMinor = inv.TotalMinor,
+                Status = PaymentStatus.Pending,
+                GatewayTransactionId = intent.PaymentIntentId
+            };
+            db.Payments.Add(pending);
+        }
+        else
+        {
+            pending.AmountMinor = inv.TotalMinor;
+            pending.GatewayTransactionId = intent.PaymentIntentId;
+            pending.MethodReference = "stripe_elements";
+        }
+
+        await db.SaveChangesAsync(ct);
+        return new StripePaymentIntentDto(
+            intent.PaymentIntentId,
+            intent.ClientSecret,
+            stripe.PublishableKey,
+            chargeMinor,
+            intent.Currency,
+            inv.Id,
+            inv.Number);
+    }
+
+    public async Task<StripeCheckoutSessionDto> CreateStripeCheckoutSessionAsync(Guid userId, Guid invoiceId, string returnBaseUrl, CancellationToken ct = default)
+    {
+        if (stripe is not { IsConfigured: true })
+            throw new DomainException("stripe.not_configured", "Stripe payment gateway is not configured.");
+
+        var inv = await db.Invoices.FirstOrDefaultAsync(i => i.Id == invoiceId, ct)
+            ?? throw new DomainException("payment.invoice_not_found", "Invoice not found.");
+        if (inv.CustomerId != userId)
+            throw new DomainException("auth.forbidden", "This invoice is not yours.");
+        if (inv.Status == InvoiceStatus.Paid)
+            throw new DomainException("payment.already_paid", "Invoice is already paid.");
+
+        var customerEmail = await db.Users.Where(u => u.Id == userId).Select(u => u.Email).FirstOrDefaultAsync(ct);
+        var chargeMinor = Math.Max(inv.TotalMinor, 3000L);
+
+        var session = await stripe.CreateCheckoutSessionAsync(
+            inv.Id, inv.Number, inv.RequestId, userId, customerEmail, chargeMinor, returnBaseUrl, ct);
+
+        var pending = await db.Payments.FirstOrDefaultAsync(
+            p => (p.RequestId == inv.RequestId && inv.RequestId != null || p.BookingId == inv.BookingId && inv.BookingId != null)
+                 && p.PayerId == userId
+                 && p.Method == PaymentMethodType.Stripe
+                 && p.Status == PaymentStatus.Pending,
+            ct);
+
+        if (pending is null)
+        {
+            pending = new Payment
+            {
+                RequestId = inv.RequestId,
+                BookingId = inv.BookingId,
+                PayerId = userId,
+                Method = PaymentMethodType.Stripe,
+                MethodReference = "stripe_checkout",
+                AmountMinor = inv.TotalMinor,
+                Status = PaymentStatus.Pending,
+                GatewayTransactionId = session.SessionId
+            };
+            db.Payments.Add(pending);
+        }
+        else
+        {
+            pending.AmountMinor = inv.TotalMinor;
+            pending.GatewayTransactionId = session.SessionId;
+            pending.MethodReference = "stripe_checkout";
+        }
+
+        await db.SaveChangesAsync(ct);
+        return new StripeCheckoutSessionDto(session.SessionId, session.Url, inv.Id);
+    }
+
+    public async Task<PaymentDto> ConfirmStripePaymentAsync(Guid userId, Guid invoiceId, StripeConfirmRequest req, CancellationToken ct = default)
+    {
+        if (stripe is not { IsConfigured: true })
+            throw new DomainException("stripe.not_configured", "Stripe payment gateway is not configured.");
+
+        var inv = await db.Invoices.FirstOrDefaultAsync(i => i.Id == invoiceId, ct)
+            ?? throw new DomainException("payment.invoice_not_found", "Invoice not found.");
+        if (inv.CustomerId != userId)
+            throw new DomainException("auth.forbidden", "This invoice is not yours.");
+
+        if (inv.Status == InvoiceStatus.Paid)
+        {
+            var existingPaid = await db.Payments
+                .Where(p => p.PayerId == userId && (p.RequestId == inv.RequestId && inv.RequestId != null || p.BookingId == inv.BookingId && inv.BookingId != null) && p.Status == PaymentStatus.Succeeded)
+                .OrderByDescending(p => p.SettledAt ?? p.CreatedAt)
+                .FirstOrDefaultAsync(ct);
+            if (existingPaid is not null)
+                return Mappings.Payment(existingPaid);
+        }
+
+        StripeGatewayVerificationResult verified;
+        if (!string.IsNullOrWhiteSpace(req.CheckoutSessionId))
+        {
+            verified = await stripe.VerifyCheckoutSessionAsync(req.CheckoutSessionId, ct);
+        }
+        else if (!string.IsNullOrWhiteSpace(req.PaymentIntentId))
+        {
+            verified = await stripe.VerifyPaymentIntentAsync(req.PaymentIntentId, ct);
+        }
+        else
+        {
+            throw new DomainException("stripe.missing_reference", "Provide either paymentIntentId or checkoutSessionId.");
+        }
+
+        if (verified.InvoiceId.HasValue && verified.InvoiceId.Value != inv.Id)
+            throw new DomainException("stripe.invoice_mismatch", "Stripe transaction belongs to a different invoice.");
+
+        if (verified.Succeeded)
+        {
+            var settled = await SettleStripeInvoiceAsync(inv, verified.TransactionId, ct);
+            return Mappings.Payment(settled);
+        }
+
+        var payment = await FindOrCreateStripePaymentAsync(inv, verified.TransactionId, ct);
+        if (verified.Status is "processing" or "requires_action")
+        {
+            payment.Status = PaymentStatus.Pending;
+            await db.SaveChangesAsync(ct);
+            return Mappings.Payment(payment);
+        }
+
+        payment.Status = PaymentStatus.Failed;
+        payment.FailureReason = verified.FailureReason ?? $"Stripe status: {verified.Status}";
+        await db.SaveChangesAsync(ct);
+        await notifier.NotifyUserAsync(inv.CustomerId, NotificationType.PaymentFailed, "Stripe payment failed",
+            payment.FailureReason, $"invoice:{inv.Id}", ct);
+        return Mappings.Payment(payment);
+    }
+
+    public async Task HandleStripeWebhookAsync(string rawJson, string signatureHeader, CancellationToken ct = default)
+    {
+        if (stripe is null)
+            throw new DomainException("stripe.not_configured", "Stripe payment gateway is not configured.");
+
+        var evt = stripe.ParseVerifiedWebhookEvent(rawJson, signatureHeader);
+        if (!evt.InvoiceId.HasValue) return;
+
+        var inv = await db.Invoices.FirstOrDefaultAsync(i => i.Id == evt.InvoiceId.Value, ct);
+        if (inv is null) return;
+
+        if (evt.Succeeded)
+        {
+            await SettleStripeInvoiceAsync(inv, evt.TransactionId, ct);
+            return;
+        }
+
+        if (string.Equals(evt.Status, "failed", StringComparison.OrdinalIgnoreCase) && inv.Status != InvoiceStatus.Paid)
+        {
+            var payment = await FindOrCreateStripePaymentAsync(inv, evt.TransactionId, ct);
+            payment.Status = PaymentStatus.Failed;
+            payment.FailureReason = evt.FailureReason ?? "Stripe payment failed.";
+            await db.SaveChangesAsync(ct);
+            await notifier.NotifyUserAsync(inv.CustomerId, NotificationType.PaymentFailed, "Stripe payment failed",
+                payment.FailureReason, $"invoice:{inv.Id}", ct);
+        }
+    }
+
+    private async Task<Payment> SettleStripeInvoiceAsync(Invoice inv, string transactionId, CancellationToken ct)
+    {
+        var payment = await FindOrCreateStripePaymentAsync(inv, transactionId, ct);
+        var wasAlreadyPaid = inv.Status == InvoiceStatus.Paid && payment.Status == PaymentStatus.Succeeded;
+
+        payment.Method = PaymentMethodType.Stripe;
+        payment.Status = PaymentStatus.Succeeded;
+        payment.SettledAt ??= clock.UtcNow;
+        if (!string.IsNullOrWhiteSpace(transactionId))
+            payment.GatewayTransactionId = transactionId;
+
+        inv.Method = PaymentMethodType.Stripe;
+        inv.Status = InvoiceStatus.Paid;
+
+        if (inv.RequestId is not null)
+        {
+            var reqEntity = await db.ServiceRequests.FirstOrDefaultAsync(x => x.Id == inv.RequestId, ct);
+            if (reqEntity is not null)
+            {
+                reqEntity.PaymentMethod = PaymentMethodType.Stripe;
+            }
+        }
+
+        await CreditProviderAsync(inv, payment, ct);
+        await db.SaveChangesAsync(ct);
+
+        if (!wasAlreadyPaid)
+        {
+            await notifier.NotifyUserAsync(inv.CustomerId, NotificationType.PaymentVerified, "Stripe payment settled",
+                $"Stripe payment for {inv.Number} ({inv.TotalMinor / 100m:0.00} EGP) succeeded.", $"invoice:{inv.Id}", ct);
+            await NotifyInvoiceCounterpartAsync(inv, NotificationType.PaymentVerified, "Stripe payment received",
+                $"Invoice {inv.Number} ({inv.SubtotalMinor / 100m:0.00} EGP net) was paid via Stripe and credited to your wallet.", ct);
+        }
+
+        return payment;
+    }
+
+    private async Task<Payment> FindOrCreateStripePaymentAsync(Invoice inv, string transactionId, CancellationToken ct)
+    {
+        Payment? payment = null;
+        if (!string.IsNullOrWhiteSpace(transactionId))
+        {
+            payment = await db.Payments.FirstOrDefaultAsync(p => p.GatewayTransactionId == transactionId, ct);
+        }
+        payment ??= await db.Payments
+            .Where(p => p.PayerId == inv.CustomerId
+                        && p.Method == PaymentMethodType.Stripe
+                        && (p.RequestId == inv.RequestId && inv.RequestId != null || p.BookingId == inv.BookingId && inv.BookingId != null))
+            .OrderByDescending(p => p.Status == PaymentStatus.Pending)
+            .ThenByDescending(p => p.CreatedAt)
+            .FirstOrDefaultAsync(ct);
+
+        if (payment is null)
+        {
+            payment = new Payment
+            {
+                RequestId = inv.RequestId,
+                BookingId = inv.BookingId,
+                PayerId = inv.CustomerId,
+                Method = PaymentMethodType.Stripe,
+                MethodReference = "stripe",
+                AmountMinor = inv.TotalMinor,
+                Status = PaymentStatus.Pending,
+                GatewayTransactionId = string.IsNullOrWhiteSpace(transactionId) ? null : transactionId
+            };
+            db.Payments.Add(payment);
+        }
+        return payment;
     }
 
     private async Task NotifyInvoiceCounterpartAsync(Invoice inv, NotificationType type, string title, string body, CancellationToken ct)

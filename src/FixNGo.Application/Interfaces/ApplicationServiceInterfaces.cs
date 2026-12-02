@@ -130,6 +130,11 @@ public interface IPaymentService
     Task<InvoiceDto> EnsureInvoiceAsync(Guid requestId, CancellationToken ct = default);
     Task<PaymentDto> PayAsync(Guid userId, Guid invoiceId, PayRequest req, CancellationToken ct = default);
     Task<InvoiceDto> ConfirmCashAsync(Guid customerId, Guid invoiceId, CancellationToken ct = default);
+    StripeConfigDto GetStripeConfig();
+    Task<StripePaymentIntentDto> CreateStripeIntentAsync(Guid userId, Guid invoiceId, CancellationToken ct = default);
+    Task<StripeCheckoutSessionDto> CreateStripeCheckoutSessionAsync(Guid userId, Guid invoiceId, string returnBaseUrl, CancellationToken ct = default);
+    Task<PaymentDto> ConfirmStripePaymentAsync(Guid userId, Guid invoiceId, StripeConfirmRequest req, CancellationToken ct = default);
+    Task HandleStripeWebhookAsync(string rawJson, string signatureHeader, CancellationToken ct = default);
     Task<WalletDto> WalletAsync(Guid userId, CancellationToken ct = default);
     Task<EarningsDto> EarningsAsync(Guid userId, CancellationToken ct = default);
     Task<IReadOnlyList<BankAccountDto>> BankAccountsAsync(Guid userId, CancellationToken ct = default);

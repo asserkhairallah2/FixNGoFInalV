@@ -19,8 +19,9 @@ public sealed class SiteGateMiddleware(RequestDelegate next, ISiteGateService ga
 
         var path = context.Request.Path;
 
-        // Allow direct loopback /health checks (e.g. systemd / local monitoring) and the unlock endpoint itself.
-        if (path.StartsWithSegments("/__site-gate"))
+        // Allow direct loopback /health checks, the unlock endpoint, and HMAC-verified Stripe webhooks.
+        if (path.StartsWithSegments("/__site-gate")
+            || path.StartsWithSegments("/api/v1/payments/stripe/webhook"))
         {
             await next(context);
             return;

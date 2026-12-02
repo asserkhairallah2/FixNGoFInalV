@@ -8,7 +8,7 @@ export { pluralCount };
 const EXTRA_EN = {
   JobEarning: 'Job earning', Earning: 'Earning', Withdrawal: 'Withdrawal', Payout: 'Payout',
   Commission: 'Platform fee', Refund: 'Refund', Adjustment: 'Adjustment', Bonus: 'Bonus',
-  CashCollected: 'Cash collected', Cash: 'Cash', Card: 'Card', ApplePay: 'Apple Pay', Wallet: 'Wallet',
+  CashCollected: 'Cash collected', Cash: 'Cash', Card: 'Card', ApplePay: 'Apple Pay', Stripe: 'Stripe', Wallet: 'Wallet',
   CheckedIn: 'Checked in', NoShow: 'No-show', Ready: 'Ready', ReadyForPickup: 'Ready for pickup',
   Flatbed: 'Flatbed', WheelLift: 'Wheel-lift', Hook: 'Hook & chain', HookAndChain: 'Hook & chain',
   Carry: 'Self-loader / Carry', Integrated: 'Integrated',
@@ -19,7 +19,7 @@ const EXTRA_EN = {
 const EXTRA_AR = {
   JobEarning: 'أرباح مهمة', Earning: 'أرباح', Withdrawal: 'سحب', Payout: 'تحويل',
   Commission: 'رسوم المنصة', Refund: 'استرداد', Adjustment: 'تسوية', Bonus: 'مكافأة',
-  CashCollected: 'تم تحصيل نقدي', Cash: 'نقدي', Card: 'بطاقة', ApplePay: 'آبل باي', Wallet: 'المحفظة',
+  CashCollected: 'تم تحصيل نقدي', Cash: 'نقدي', Card: 'بطاقة', ApplePay: 'آبل باي', Stripe: 'Stripe (سترايب)', Wallet: 'المحفظة',
   CheckedIn: 'تم تسجيل الوصول', NoShow: 'لم يحضر', Ready: 'جاهز', ReadyForPickup: 'جاهز للاستلام',
   Flatbed: 'سطحة', WheelLift: 'رفع العجلات', Hook: 'خطاف وسلسلة', HookAndChain: 'خطاف وسلسلة',
   Carry: 'ونش حمّال', Integrated: 'ونش متكامل',

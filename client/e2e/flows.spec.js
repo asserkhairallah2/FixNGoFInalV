@@ -344,7 +344,8 @@ test('F05 non-cash payment methods locked in C14/C33/C34 UI + gateway card API',
     await loginUI(page, 'owner');
     const origin = await page.evaluate(() => location.origin);
     await page.goto(`${origin}/#/C34`);
-    await expect(page.locator('[data-testid="payment-locked-Card"]')).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator('[data-testid="payment-active-Stripe"]')).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator('[data-testid="payment-locked-Card"]')).toBeVisible();
     await expect(page.locator('[data-testid="payment-locked-ApplePay"]')).toBeVisible();
     await expect(page.locator('[data-testid="locked-add-card-btn"]')).toBeDisabled();
 

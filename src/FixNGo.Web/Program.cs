@@ -105,6 +105,10 @@ var mapsOptions = new GoogleMapsOptions();
 builder.Configuration.GetSection("Maps").Bind(mapsOptions);
 builder.Services.AddSingleton(mapsOptions);
 builder.Services.AddHttpClient<GoogleMapsService>(client => client.Timeout = TimeSpan.FromSeconds(10));
+var stripeOptions = new StripeOptions();
+builder.Configuration.GetSection("Stripe").Bind(stripeOptions);
+builder.Services.AddSingleton(stripeOptions);
+builder.Services.AddHttpClient<IStripeCheckoutGateway, StripeCheckoutGateway>(client => client.Timeout = TimeSpan.FromSeconds(20));
 builder.Services.AddFixNGoTokenService(signingKey, issuer, audience, accessMinutes);
 builder.Services.AddSingleton(new AuthOptions
 {
@@ -257,7 +261,7 @@ app.MapControllerRoute(
     pattern: "{controller=Home}/{action=Index}/{id?}");
 app.MapHub<FixNGo.Web.Hubs.AppHub>("/hubs/app");
 app.MapGet("/health", () => Results.Ok(new { status = "ok", utc = DateTime.UtcNow }));
-app.MapGet("/api/v1/system/status", async (ISystemStatusService statusService, GoogleMapsOptions gm, ZohoEmailOptions em, CancellationToken ct) =>
+app.MapGet("/api/v1/system/status", async (ISystemStatusService statusService, GoogleMapsOptions gm, ZohoEmailOptions em, StripeOptions stp, CancellationToken ct) =>
 {
     var st = await statusService.GetStatusAsync(simulatorsEnabled, ct);
     return Results.Ok(new
@@ -267,7 +271,9 @@ app.MapGet("/api/v1/system/status", async (ISystemStatusService statusService, G
         version = st.Version,
         simulatorsEnabled = st.SimulatorsEnabled,
         googleMapsApiKey = gm.ApiKey,
-        emailConfigured = em.IsConfigured
+        emailConfigured = em.IsConfigured,
+        stripeConfigured = stp.IsConfigured,
+        stripePublishableKey = stp.PublishableKey
     });
 });
 
