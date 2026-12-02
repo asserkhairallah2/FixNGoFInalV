@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { Lock } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   usePrefs, useNav, useSession,
@@ -3293,20 +3294,14 @@ export function C14({ params }) {
   const c = useColors();
   const { req, reqId } = useActiveRequest(params);
   const { data: invoice, refetch: refetchInvoice } = useInvoiceForRequest(reqId);
-  const { data: methods = [] } = useMethods();
   const payMut = usePay(invoice?.id);
 
-  const [methodType, setMethodType] = useState('Cash');
-  const [selectedCardId, setSelectedCardId] = useState(methods[0]?.id || null);
+  const methodType = 'Cash';
   const [err, setErr] = useState('');
 
   useEffect(() => {
     if (reqId) refetchInvoice?.();
   }, [reqId]);
-
-  useEffect(() => {
-    if (!selectedCardId && methods[0]?.id) setSelectedCardId(methods[0].id);
-  }, [methods, selectedCardId]);
 
   const totalMinor = invoice?.totalMinor ?? req?.quoteMinor ?? req?.estimateMinor ?? 0;
   const isPaid = invoice?.status === 'Paid';
@@ -3319,8 +3314,8 @@ export function C14({ params }) {
     }
     try {
       const payment = await payMut.mutateAsync({
-        method: methodType,
-        paymentMethodId: methodType === 'Card' ? selectedCardId : null,
+        method: 'Cash',
+        paymentMethodId: null,
       });
       if (payment?.status === 'Failed') {
         go('C35', { id: reqId, failureReason: payment.failureReason });
@@ -3336,6 +3331,36 @@ export function C14({ params }) {
       setErr(ex.message || t('Payment could not be completed', 'تعذر إتمام عملية الدفع'));
     }
   };
+
+  const paymentOptions = [
+    {
+      id: 'Cash',
+      locked: false,
+      icon: '💵',
+      titleEn: 'Cash to Provider',
+      titleAr: 'نقداً لمقدم الخدمة (كاش)',
+      subEn: 'Pay directly upon completion',
+      subAr: 'ادفع نقداً بعد انتهاء الخدمة',
+    },
+    {
+      id: 'Card',
+      locked: true,
+      icon: '💳',
+      titleEn: 'Credit / Debit Card (Meza / Visa / MC)',
+      titleAr: 'بطاقة بنكية (ميزة / فيزا / ماستركارد)',
+      subEn: 'Locked — Cash payment only',
+      subAr: 'مقفول حالياً — الدفع النقدي فقط متاح',
+    },
+    {
+      id: 'ApplePay',
+      locked: true,
+      icon: '',
+      titleEn: 'Apple Pay / Digital Wallet',
+      titleAr: 'آبل باي / محفظة رقمية',
+      subEn: 'Locked — Cash payment only',
+      subAr: 'مقفول حالياً — الدفع النقدي فقط متاح',
+    },
+  ];
 
   return (
     <div className="flex flex-col min-h-full pb-24" style={{ backgroundColor: c.bg }}>
@@ -3380,69 +3405,69 @@ export function C14({ params }) {
                 {t('Choose How to Pay', 'اختر طريقة السداد')}
               </div>
               <div className="space-y-2">
-                {[
-                  { id: 'Cash', icon: '💵', titleEn: 'Cash to Provider', titleAr: 'نقداً لمقدم الخدمة (كاش)', subEn: 'Pay directly upon completion', subAr: 'ادفع نقداً بعد انتهاء الخدمة' },
-                  { id: 'Card', icon: '💳', titleEn: 'Credit / Debit Card (Meza / Visa / MC)', titleAr: 'بطاقة بنكية (ميزة / فيزا / ماستركارد)', subEn: 'Instant encrypted settlement', subAr: 'سداد إلكتروني فوري ومؤمن' },
-                  { id: 'ApplePay', icon: '', titleEn: 'Apple Pay / Digital Wallet', titleAr: 'آبل باي / محفظة رقمية', subEn: 'One-tap biometric checkout', subAr: 'دفع سريع بلمسة واحدة' },
-                ].map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => setMethodType(opt.id)}
-                    className="w-full p-3 rounded-xl text-start flex items-center justify-between transition-all"
-                    style={{
-                      backgroundColor: methodType === opt.id ? c.accentBg : c.surface2,
-                      border: `1.5px solid ${methodType === opt.id ? c.accent : c.border}`,
-                    }}
-                  >
-                    <div className="flex items-center gap-3">
-                      <span className="text-xl">{opt.icon}</span>
-                      <div>
-                        <div className="text-xs font-bold" style={{ color: c.text }}>{t(opt.titleEn, opt.titleAr)}</div>
-                        <div className="text-[11px]" style={{ color: c.text2 }}>{t(opt.subEn, opt.subAr)}</div>
-                      </div>
-                    </div>
-                    <span className="text-xs font-bold" style={{ color: methodType === opt.id ? c.accent : c.text3 }}>
-                      {methodType === opt.id ? '●' : '○'}
-                    </span>
-                  </button>
-                ))}
-              </div>
-
-              {methodType === 'Card' && (
-                <div className="mt-3 pt-3 border-t space-y-2" style={{ borderColor: c.border }}>
-                  {methods.map((m) => (
+                {paymentOptions.map((opt) => {
+                  const selected = !opt.locked && methodType === opt.id;
+                  return (
                     <button
-                      key={m.id}
+                      key={opt.id}
                       type="button"
-                      onClick={() => setSelectedCardId(m.id)}
-                      className="w-full p-2.5 rounded-xl flex items-center justify-between text-xs font-semibold"
+                      disabled={opt.locked}
+                      data-testid={`payment-option-${opt.id}`}
+                      className={`w-full p-3 rounded-xl text-start flex items-center justify-between transition-all ${
+                        opt.locked ? 'opacity-60 cursor-not-allowed select-none' : ''
+                      }`}
                       style={{
-                        backgroundColor: selectedCardId === m.id ? c.accentBg : c.surface,
-                        border: `1px solid ${selectedCardId === m.id ? c.accent : c.border}`,
-                        color: c.text,
+                        backgroundColor: selected ? c.accentBg : c.surface2,
+                        border: `1.5px solid ${selected ? c.accent : c.border}`,
                       }}
                     >
-                      <span>💳 {m.brand || 'Visa'} •••• {m.last4 || '----'}</span>
-                      <span dir="ltr">{m.expMonth}/{m.expYear}</span>
+                      <div className="flex items-center gap-3">
+                        <span className="text-xl">{opt.icon}</span>
+                        <div>
+                          <div className="text-xs font-bold flex items-center gap-1.5" style={{ color: opt.locked ? c.text2 : c.text }}>
+                            <span>{t(opt.titleEn, opt.titleAr)}</span>
+                          </div>
+                          <div className="text-[11px]" style={{ color: opt.locked ? c.text3 : c.text2 }}>
+                            {t(opt.subEn, opt.subAr)}
+                          </div>
+                        </div>
+                      </div>
+                      {opt.locked ? (
+                        <span
+                          data-testid={`payment-locked-${opt.id}`}
+                          className="inline-flex items-center gap-1 text-[10px] font-bold px-2.5 py-1 rounded-full shrink-0"
+                          style={{ backgroundColor: c.surface, border: `1px solid ${c.border}`, color: c.text3 }}
+                        >
+                          <Lock size={11} />
+                          <span>{t('Locked', 'مقفول')}</span>
+                        </span>
+                      ) : (
+                        <span className="text-xs font-bold" style={{ color: selected ? c.accent : c.text3 }}>
+                          {selected ? '●' : '○'}
+                        </span>
+                      )}
                     </button>
-                  ))}
-                  <button
-                    type="button"
-                    onClick={() => go('C33', { id: reqId })}
-                    className="text-xs font-bold"
-                    style={{ color: c.accent }}
-                  >
-                    {t('+ Add New Bank Card', '+ إضافة بطاقة بنكية جديدة')}
-                  </button>
-                </div>
-              )}
+                  );
+                })}
+              </div>
+              <div
+                className="mt-3 pt-2.5 border-t flex items-center gap-2 text-[11px]"
+                style={{ borderColor: c.border, color: c.text3 }}
+              >
+                <Lock size={12} className="shrink-0" />
+                <span>
+                  {t(
+                    'Electronic payment methods are currently locked. Cash payment is active.',
+                    'وسائل الدفع الإلكتروني مقفولة حالياً — الدفع النقدي (كاش) فقط هو المفعل.'
+                  )}
+                </span>
+              </div>
             </Card>
 
             <PrimaryButton testId="screen-primary" onClick={handlePayNow} disabled={payMut.isPending}>
               {payMut.isPending
                 ? t('Processing Payment...', 'جارٍ معالجة الدفع...')
-                : `${t('Confirm & Pay', 'تأكيد وسداد')} ${egp(totalMinor, isAr)}`}
+                : `${t('Confirm & Pay Cash', 'تأكيد وسداد نقداً')} ${egp(totalMinor, isAr)}`}
             </PrimaryButton>
           </>
         )}
@@ -3451,116 +3476,84 @@ export function C14({ params }) {
   );
 }
 
-export function C33({ params }) {
+export function C33() {
   const { t } = usePrefs();
-  const { go, back } = useNav();
+  const { back } = useNav();
   const c = useColors();
-  const addCardMut = useAddCard();
-  const [number, setNumber] = useState('');
-  const [expMonth, setExpMonth] = useState('');
-  const [expYear, setExpYear] = useState('');
-  const [label, setLabel] = useState('');
-  const [isDefault, setIsDefault] = useState(false);
-  const [err, setErr] = useState('');
-
-  const [fieldErrors, setFieldErrors] = useState({});
-
-  const handleSaveCard = async (e) => {
-    if (e?.preventDefault) e.preventDefault();
-    setErr('');
-    const nextErrors = {};
-    if (!number.trim()) {
-      nextErrors.Number = t('Card number is required.', 'يرجى إدخال رقم البطاقة البنكية.');
-    } else if (!luhnCheck(number)) {
-      nextErrors.Number = t('Please enter a valid 16-digit card number (Luhn check failed).', 'يرجى إدخال رقم بطاقة بنكية صحيح مكون من ١٦ رقماً.');
-    }
-    const parsedMonth = Number(expMonth);
-    const parsedYear = Number(expYear);
-    const currentYear = new Date().getUTCFullYear();
-    if (!expMonth || Number.isNaN(parsedMonth) || parsedMonth < 1 || parsedMonth > 12) {
-      nextErrors.ExpMonth = t('Enter valid month (1–12).', 'أدخل شهراً صحيحاً (١–١٢).');
-    }
-    if (!expYear || Number.isNaN(parsedYear) || parsedYear < currentYear || parsedYear > currentYear + 20) {
-      nextErrors.ExpYear = t(`Enter valid year (${currentYear}+).`, `أدخل سنة انتهاء صحيحة (${currentYear}+).`);
-    }
-    if (Object.keys(nextErrors).length > 0) {
-      setFieldErrors(nextErrors);
-      setErr(Object.values(nextErrors)[0]);
-      return;
-    }
-    setFieldErrors({});
-    try {
-      await addCardMut.mutateAsync({
-        number: number.replace(/\D/g, ''),
-        expMonth: parsedMonth,
-        expYear: parsedYear,
-        label: label.trim() || null,
-        isDefault,
-      });
-      go('C34', params);
-    } catch (ex) {
-      if (ex.fieldErrors) {
-        setFieldErrors({
-          ...ex.fieldErrors,
-          Number: ex.fieldErrors.number || ex.fieldErrors.Number || '',
-        });
-      }
-      setErr(ex.message || t('Could not add card', 'تعذر حفظ البطاقة البنكية'));
-    }
-  };
 
   return (
     <div className="flex flex-col min-h-full pb-24" style={{ backgroundColor: c.bg }}>
       <AppTopBar title={t('Add Payment Card', 'إضافة بطاقة دفع')} onBack={back} />
-      <FormValidationProvider errors={fieldErrors} onClearField={(kName) => setFieldErrors((p) => ({ ...p, [kName]: '', Number: kName.toLowerCase() === 'number' ? '' : p.Number }))}>
-      <form noValidate onSubmit={handleSaveCard} className="px-4 pt-4 space-y-4">
-        {err && <Banner tone="danger" title={err} />}
-        <Card>
-          <InputField
-            label={t('Card Number (16 digits)', 'رقم البطاقة (١٦ رقماً)')}
-            value={number}
-            onChange={setNumber}
-            testId="field-Number"
-            dir="ltr"
-            placeholder="4532 0151 1283 0366"
-          />
-          <div className="grid grid-cols-2 gap-3">
+      <div className="px-4 pt-4 space-y-4">
+        <Banner
+          tone="warning"
+          title={t('Card Payments Locked', 'الدفع بالبطاقات مقفول حالياً')}
+          subtitle={t(
+            'Adding or paying with bank cards is currently locked. Only Cash payments are enabled.',
+            'إضافة البطاقات البنكية أو الدفع الإلكتروني مقفول حالياً. الدفع النقدي (كاش) فقط هو المتاح.'
+          )}
+        />
+        <fieldset disabled className="opacity-55 pointer-events-none select-none">
+          <Card>
+            <div className="flex items-center justify-between mb-3">
+              <span className="text-xs font-bold uppercase tracking-wider" style={{ color: c.text3 }}>
+                {t('Card Details', 'بيانات البطاقة')}
+              </span>
+              <span
+                className="inline-flex items-center gap-1 text-[10px] font-bold px-2.5 py-1 rounded-full"
+                style={{ backgroundColor: c.surface2, border: `1px solid ${c.border}`, color: c.text3 }}
+              >
+                <Lock size={11} />
+                <span>{t('Locked', 'مقفول')}</span>
+              </span>
+            </div>
             <InputField
-              label={t('Expiry Month', 'شهر الانتهاء')}
-              type="number"
-              value={expMonth}
-              onChange={setExpMonth}
-              testId="field-ExpMonth"
+              label={t('Card Number (16 digits)', 'رقم البطاقة (١٦ رقماً)')}
+              value=""
+              onChange={() => {}}
+              testId="field-Number"
               dir="ltr"
-              placeholder="MM"
+              placeholder="•••• •••• •••• ••••"
             />
+            <div className="grid grid-cols-2 gap-3">
+              <InputField
+                label={t('Expiry Month', 'شهر الانتهاء')}
+                type="number"
+                value=""
+                onChange={() => {}}
+                testId="field-ExpMonth"
+                dir="ltr"
+                placeholder="MM"
+              />
+              <InputField
+                label={t('Expiry Year', 'سنة الانتهاء')}
+                type="number"
+                value=""
+                onChange={() => {}}
+                testId="field-ExpYear"
+                dir="ltr"
+                placeholder="YYYY"
+              />
+            </div>
             <InputField
-              label={t('Expiry Year', 'سنة الانتهاء')}
-              type="number"
-              value={expYear}
-              onChange={setExpYear}
-              testId="field-ExpYear"
-              dir="ltr"
-              placeholder="YYYY"
+              label={t('Card Nickname (Optional)', 'اسم البطاقة المميز (اختياري)')}
+              value=""
+              onChange={() => {}}
+              testId="field-Label"
+              placeholder={t('Locked', 'مقفول')}
             />
-          </div>
-          <InputField
-            label={t('Card Nickname (Optional)', 'اسم البطاقة المميز (اختياري)')}
-            value={label}
-            onChange={setLabel}
-            testId="field-Label"
-            placeholder={t('E.g. Personal Card', 'مثال: بطاقتي الشخصية')}
-          />
-          <div className="flex items-center justify-between pt-2">
-            <span className="text-xs font-semibold" style={{ color: c.text }}>{t('Set as default payment method', 'تعيين كوسيلة دفع افتراضية')}</span>
-            <ToggleSwitch checked={isDefault} onChange={setIsDefault} testId="toggle-isDefault" />
-          </div>
-        </Card>
-        <PrimaryButton type="submit" testId="screen-primary" disabled={addCardMut.isPending}>
-          {addCardMut.isPending ? t('Saving Card...', 'جارٍ حفظ البطاقة...') : t('Save Card', 'حفظ البطاقة')}
+          </Card>
+        </fieldset>
+        <PrimaryButton type="button" testId="screen-primary" disabled>
+          <span className="inline-flex items-center justify-center gap-1.5">
+            <Lock size={14} />
+            <span>{t('Card Entry Locked', 'إدخال البطاقات مقفول')}</span>
+          </span>
         </PrimaryButton>
-      </form>
-      </FormValidationProvider>
+        <SecondaryButton type="button" onClick={back}>
+          {t('Back', 'رجوع')}
+        </SecondaryButton>
+      </div>
     </div>
   );
 }
@@ -3569,7 +3562,6 @@ export function C34({ params }) {
   const { t, isAr } = usePrefs();
   const { go, back } = useNav();
   const c = useColors();
-  const qc = useQueryClient();
   const hasCheckoutContext = Boolean(params?.id);
   const { req, reqId } = useActiveRequest(hasCheckoutContext ? params : {});
   const { data: invoice, refetch: refetchInvoice } = useInvoiceForRequest(hasCheckoutContext ? reqId : null);
@@ -3578,13 +3570,7 @@ export function C34({ params }) {
   const [err, setErr] = useState('');
 
   const totalMinor = invoice?.totalMinor ?? req?.quoteMinor ?? req?.estimateMinor ?? 0;
-  const defaultCard = methods.find((m) => m.isDefault) || methods[0] || null;
   const isPaid = invoice?.status === 'Paid';
-
-  const setDefault = async (id) => {
-    await post(`/payments/methods/${id}/default`, {});
-    qc.invalidateQueries({ queryKey: k.methods });
-  };
 
   const handlePayNow = async () => {
     setErr('');
@@ -3594,8 +3580,8 @@ export function C34({ params }) {
     }
     try {
       const payment = await payMut.mutateAsync({
-        method: defaultCard ? 'Card' : 'Cash',
-        paymentMethodId: defaultCard?.id || null,
+        method: 'Cash',
+        paymentMethodId: null,
       });
       if (payment?.status === 'Failed') {
         go('C35', { id: reqId, failureReason: payment.failureReason });
@@ -3645,41 +3631,82 @@ export function C34({ params }) {
               <span className="text-2xl">💵</span>
               <div>
                 <div className="text-sm font-bold" style={{ color: c.text }}>{t('Cash (EGP)', 'الدفع النقدي (ج.م)')}</div>
-                <div className="text-xs" style={{ color: c.text2 }}>{t('Always available for roadside jobs', 'متاح دائماً لخدمات الطريق')}</div>
+                <div className="text-xs" style={{ color: c.text2 }}>{t('Active payment method for all services', 'وسيلة الدفع المفعلة لجميع الخدمات')}</div>
               </div>
             </div>
             <StatusBadge status="Active" />
           </div>
         </Card>
 
+        <Card className="opacity-60 select-none">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-3">
+              <span className="text-2xl">💳</span>
+              <div>
+                <div className="text-sm font-bold" style={{ color: c.text2 }}>
+                  {t('Credit / Debit Card (Meza / Visa / MC)', 'بطاقة بنكية (ميزة / فيزا / ماستركارد)')}
+                </div>
+                <div className="text-xs" style={{ color: c.text3 }}>
+                  {t('Locked — Cash payment only', 'مقفول حالياً — الدفع النقدي فقط متاح')}
+                </div>
+              </div>
+            </div>
+            <span
+              data-testid="payment-locked-Card"
+              className="inline-flex items-center gap-1 text-[10px] font-bold px-2.5 py-1 rounded-full shrink-0"
+              style={{ backgroundColor: c.surface2, border: `1px solid ${c.border}`, color: c.text3 }}
+            >
+              <Lock size={11} />
+              <span>{t('Locked', 'مقفول')}</span>
+            </span>
+          </div>
+        </Card>
+
+        <Card className="opacity-60 select-none">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-3">
+              <span className="text-2xl"></span>
+              <div>
+                <div className="text-sm font-bold" style={{ color: c.text2 }}>
+                  {t('Apple Pay / Digital Wallet', 'آبل باي / محفظة رقمية')}
+                </div>
+                <div className="text-xs" style={{ color: c.text3 }}>
+                  {t('Locked — Cash payment only', 'مقفول حالياً — الدفع النقدي فقط متاح')}
+                </div>
+              </div>
+            </div>
+            <span
+              data-testid="payment-locked-ApplePay"
+              className="inline-flex items-center gap-1 text-[10px] font-bold px-2.5 py-1 rounded-full shrink-0"
+              style={{ backgroundColor: c.surface2, border: `1px solid ${c.border}`, color: c.text3 }}
+            >
+              <Lock size={11} />
+              <span>{t('Locked', 'مقفول')}</span>
+            </span>
+          </div>
+        </Card>
+
         {methods.map((m) => (
-          <Card key={m.id}>
+          <Card key={m.id} className="opacity-55 select-none">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-3">
                 <span className="text-2xl">💳</span>
                 <div>
-                  <div className="text-sm font-bold" style={{ color: c.text }}>
+                  <div className="text-sm font-bold" style={{ color: c.text2 }}>
                     {m.label || m.brand || 'Card'} {m.last4 ? `•••• ${m.last4}` : ''}
                   </div>
-                  <div className="text-xs" style={{ color: c.text2 }}>
+                  <div className="text-xs" style={{ color: c.text3 }}>
                     {m.expMonth && m.expYear ? `${t('Expires', 'تنتهي')} ${m.expMonth}/${m.expYear}` : formatLabel(m.type, isAr)}
                   </div>
                 </div>
               </div>
-              {m.isDefault ? (
-                <span className="text-[10px] font-bold px-2.5 py-1 rounded-full" style={{ backgroundColor: c.accentBg, color: c.accent }}>
-                  {t('Default', 'افتراضية')}
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setDefault(m.id)}
-                  className="text-xs font-semibold"
-                  style={{ color: c.accent }}
-                >
-                  {t('Make Default', 'تعيين كافتراضية')}
-                </button>
-              )}
+              <span
+                className="inline-flex items-center gap-1 text-[10px] font-bold px-2.5 py-1 rounded-full shrink-0"
+                style={{ backgroundColor: c.surface2, border: `1px solid ${c.border}`, color: c.text3 }}
+              >
+                <Lock size={11} />
+                <span>{t('Locked', 'مقفول')}</span>
+              </span>
             </div>
           </Card>
         ))}
@@ -3694,12 +3721,19 @@ export function C34({ params }) {
             <PrimaryButton testId="screen-primary" onClick={handlePayNow} disabled={payMut.isPending}>
               {payMut.isPending
                 ? t('Processing Payment...', 'جارٍ معالجة الدفع...')
-                : `${t('Pay Now', 'ادفع الآن')} (${egp(totalMinor, isAr)})`}
+                : `${t('Pay Cash Now', 'ادفع نقداً الآن')} (${egp(totalMinor, isAr)})`}
             </PrimaryButton>
           )}
-          <SecondaryButton onClick={() => go('C33', hasCheckoutContext ? { id: reqId } : { from: 'profile' })}>
-            {t('+ Add New Card', '+ إضافة بطاقة جديدة')}
-          </SecondaryButton>
+          <button
+            type="button"
+            disabled
+            data-testid="locked-add-card-btn"
+            className="w-full py-3 px-4 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 opacity-55 cursor-not-allowed select-none"
+            style={{ backgroundColor: c.surface2, border: `1px solid ${c.border}`, color: c.text3 }}
+          >
+            <Lock size={13} />
+            <span>{t('+ Add New Card (Locked)', '+ إضافة بطاقة جديدة (مقفول)')}</span>
+          </button>
         </div>
       </div>
     </div>
@@ -3717,15 +3751,12 @@ export function C35({ params }) {
       <div className="px-4 pt-6 space-y-4">
         <Banner
           tone="danger"
-          title={t('Card Authorization Declined', 'تم رفض تفويض البطاقة من البنك')}
-          subtitle={params?.failureReason || t('Your bank declined the transaction. You can retry with another card or switch to Cash.', 'رفض البنك المعاملة. يمكنك المحاولة ببطاقة أخرى أو التحويل للدفع النقدي.')}
+          title={t('Electronic Payment Unavailable', 'الدفع الإلكتروني مقفول حالياً')}
+          subtitle={params?.failureReason || t('Non-cash payment methods are locked. Please complete your payment via Cash.', 'وسائل الدفع غير النقدية مقفولة حالياً. يرجى إتمام السداد نقداً (كاش).')}
         />
         <PrimaryButton onClick={() => go('C14', params)}>
-          {t('Try Another Payment Method', 'تجربة وسيلة دفع أخرى')}
+          {t('Pay with Cash', 'الدفع نقداً (كاش)')}
         </PrimaryButton>
-        <SecondaryButton onClick={() => go('C33', params)}>
-          {t('Add a Different Card', 'إضافة بطاقة بنكية مختلفة')}
-        </SecondaryButton>
       </div>
     </div>
   );

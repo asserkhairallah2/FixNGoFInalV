@@ -335,26 +335,27 @@ test('F04 slot-based booking via C19 UI (Cairo time, no [object Object]) + SC11 
   }
 });
 
-test('F05 card add via C33 UI form (with Luhn validation) + card payment', async ({ browser }) => {
+test('F05 non-cash payment methods locked in C14/C33/C34 UI + gateway card API', async ({ browser }) => {
   const seeded = readSeeded();
   const context = await browser.newContext();
   const page = await context.newPage();
   const logs = attachConsoleWatch(page);
   try {
     await loginUI(page, 'owner');
-    await page.goto(`${await page.evaluate(() => location.origin)}/#/C33`);
-    await page.locator('[data-testid="field-Number"]').fill('5555 5555 5555 4444');
-    await page.locator('[data-testid="field-ExpMonth"]').fill('12');
-    await page.locator('[data-testid="field-ExpYear"]').fill('2030');
-    await page.locator('[data-testid="field-Label"]').fill('E2E UI Visa');
-    await page.locator('[data-testid="screen-primary"]').click();
-    await page.waitForFunction(() => (window.__fixngoRoute?.path || '').includes('#/C34'), null, { timeout: 15_000 });
+    const origin = await page.evaluate(() => location.origin);
+    await page.goto(`${origin}/#/C34`);
+    await expect(page.locator('[data-testid="payment-locked-Card"]')).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator('[data-testid="payment-locked-ApplePay"]')).toBeVisible();
+    await expect(page.locator('[data-testid="locked-add-card-btn"]')).toBeDisabled();
+
+    await page.goto(`${origin}/#/C33`);
+    await expect(page.locator('[data-testid="screen-primary"]')).toBeDisabled({ timeout: 10_000 });
 
     const clean = logs.filter((l) => ['error', 'warning', 'pageerror'].includes(l.type));
     expect(clean).toEqual([]);
-    recordFlow('F05 card add (UI C33 form)', 'PASS', { last4: '4444', console: clean });
+    recordFlow('F05 non-cash locked UI (C33/C34)', 'PASS', { locked: true, console: clean });
   } catch (err) {
-    recordFlow('F05 card add (UI C33 form)', 'FAIL', { error: err.message });
+    recordFlow('F05 non-cash locked UI (C33/C34)', 'FAIL', { error: err.message });
     throw err;
   } finally {
     await context.close();
