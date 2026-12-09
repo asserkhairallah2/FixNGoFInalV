@@ -258,12 +258,28 @@ public sealed class RequestService(
             ? new Dictionary<Guid, User>()
             : await db.Users.Where(u => providerIds.Contains(u.Id)).ToDictionaryAsync(u => u.Id, ct);
         var serviceTypeKeys = await db.ServiceTypes.ToDictionaryAsync(s => s.Id, s => s.Key, ct);
+        var requestIds = list.Select(r => r.Id).ToList();
+        var rawInvoices = requestIds.Count == 0
+            ? []
+            : await db.Invoices.Where(i => i.RequestId != null && requestIds.Contains(i.RequestId.Value)).ToListAsync(ct);
+        var invoicesByReq = rawInvoices
+            .GroupBy(i => i.RequestId!.Value)
+            .ToDictionary(g => g.Key, g => g.OrderByDescending(x => x.IssuedAt).First());
 
         return list.Select(r =>
         {
             var dto = Mappings.Request(r);
             if (r.ServiceTypeId is Guid stId && serviceTypeKeys.TryGetValue(stId, out var stKey))
                 dto = dto with { ServiceTypeKey = stKey };
+            if (invoicesByReq.TryGetValue(r.Id, out var inv))
+            {
+                dto = dto with
+                {
+                    CustomerCashConfirmed = r.CustomerCashConfirmed || inv.CustomerCashConfirmed,
+                    InvoiceStatus = inv.Status,
+                    InvoiceMethod = inv.Method
+                };
+            }
 
             if (r.AssignedProviderId is not null && profiles.TryGetValue(r.AssignedProviderId.Value, out var prof))
             {
@@ -352,6 +368,8 @@ public sealed class RequestService(
         if (r.AssignedProviderId != providerId)
             throw new DomainException("auth.forbidden", "This request is not assigned to you.");
         var prevStatus = r.Status;
+        if (prevStatus == RequestStatus.Completed && req.Status is RequestStatus.AwaitingPayment or RequestStatus.Working or RequestStatus.Completed)
+            return await GetAsync(providerId, false, r.Id, ct);
         r.Status = StateMachines.Request.Transition(r.Status, req.Status);
         if (req.Status == RequestStatus.Accepted) r.AcceptedAt = clock.UtcNow;
         if (req.Status == RequestStatus.Completed && prevStatus != RequestStatus.Completed)
@@ -431,7 +449,8 @@ public sealed class RequestService(
         if (map.TryGetValue(req.Status, out var nt))
             await notifier.NotifyUserAsync(r.CustomerId, nt, "Request update", $"{r.Code}: {req.Status}", $"request:{r.Id}", ct);
         await notifier.BroadcastUserEventAsync(r.CustomerId, "request.updated", new { requestId = r.Id, status = r.Status.ToString() }, ct);
-        return Mappings.Request(r);
+        await notifier.BroadcastUserEventAsync(providerId, "request.updated", new { requestId = r.Id, status = r.Status.ToString() }, ct);
+        return await GetAsync(providerId, false, r.Id, ct);
     }
 
     private async Task<ServiceRequest> Visible(Guid callerId, bool isAdmin, Guid id, CancellationToken ct)
@@ -459,6 +478,19 @@ public sealed class RequestService(
         {
             var stKey = await db.ServiceTypes.Where(s => s.Id == stId).Select(s => s.Key).FirstOrDefaultAsync(ct);
             if (stKey is not null) dto = dto with { ServiceTypeKey = stKey };
+        }
+        var inv = await db.Invoices
+            .Where(i => i.RequestId == r.Id)
+            .OrderByDescending(i => i.IssuedAt)
+            .FirstOrDefaultAsync(ct);
+        if (inv is not null)
+        {
+            dto = dto with
+            {
+                CustomerCashConfirmed = r.CustomerCashConfirmed || inv.CustomerCashConfirmed,
+                InvoiceStatus = inv.Status,
+                InvoiceMethod = inv.Method
+            };
         }
         if (r.AssignedProviderId is not null)
         {

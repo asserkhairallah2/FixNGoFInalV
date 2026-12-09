@@ -40,6 +40,16 @@ public sealed class PaymentController(IPaymentService svc, IConfiguration cfg) :
     [Authorize(Roles = nameof(Role.CarOwner))]
     public async Task<IActionResult> ConfirmCash(Guid id, CancellationToken ct) => Ok(await svc.ConfirmCashAsync(this.UserId(), id, ct));
 
+    [HttpPost("invoices/{id:guid}/confirm-cash-received")]
+    [Authorize(Policy = "Provider")]
+    public async Task<IActionResult> ConfirmCashReceived(Guid id, [FromBody] ConfirmCashReceivedRequest? req, CancellationToken ct) =>
+        Ok(await svc.ConfirmCashReceivedAsync(this.UserId(), id, req, ct));
+
+    [HttpPost("requests/{requestId:guid}/confirm-cash-received")]
+    [Authorize(Policy = "Provider")]
+    public async Task<IActionResult> ConfirmCashReceivedForRequest(Guid requestId, [FromBody] ConfirmCashReceivedRequest? req, CancellationToken ct) =>
+        Ok(await svc.ConfirmCashReceivedForRequestAsync(this.UserId(), requestId, req, ct));
+
     // ---- Stripe Payment Element, Hosted Checkout & Webhook ----
     [HttpGet("stripe/config")]
     public IActionResult StripeConfig() => Ok(svc.GetStripeConfig());

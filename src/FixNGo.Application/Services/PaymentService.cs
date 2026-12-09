@@ -171,6 +171,12 @@ public sealed class PaymentService(
         if (inv.CustomerId != userId) throw new DomainException("auth.forbidden", "This invoice is not yours.");
         if (inv.Status == InvoiceStatus.Paid) throw new DomainException("payment.already_paid", "Invoice is already paid.");
 
+        if (req.Method == PaymentMethodType.Cash)
+        {
+            var cashPayment = await SelectCustomerCashAsync(inv, req.IdempotencyKey, ct);
+            return Mappings.Payment(cashPayment);
+        }
+
         string token;
         string? reference = null;
         if (req.Method == PaymentMethodType.Card)
@@ -182,7 +188,7 @@ public sealed class PaymentService(
             reference = pm?.Id.ToString();
         }
         else if (req.Method == PaymentMethodType.ApplePay) token = "applepay";
-        else token = "cash";
+        else token = "card";
 
         var payment = new Payment
         {
@@ -191,37 +197,6 @@ public sealed class PaymentService(
             IdempotencyKey = req.IdempotencyKey
         };
         db.Payments.Add(payment);
-
-        if (req.Method == PaymentMethodType.Cash)
-        {
-            payment.Status = PaymentStatus.Succeeded;
-            payment.SettledAt = clock.UtcNow;
-            inv.Method = PaymentMethodType.Cash;
-            inv.Status = InvoiceStatus.Paid;
-            inv.CustomerCashConfirmed = true;
-            if (inv.RequestId is not null)
-            {
-                var reqEntity = await db.ServiceRequests.FirstOrDefaultAsync(x => x.Id == inv.RequestId, ct);
-                if (reqEntity is not null)
-                {
-                    reqEntity.PaymentMethod = PaymentMethodType.Cash;
-                    reqEntity.CustomerCashConfirmed = true;
-                }
-            }
-            db.PaymentReviews.Add(new PaymentReview
-            {
-                PaymentId = payment.Id, RequestId = inv.RequestId ?? Guid.Empty,
-                RecordedMinor = inv.TotalMinor, CustomerConfirmedMinor = inv.TotalMinor, ProviderCollectedMinor = inv.TotalMinor,
-                Status = PaymentReviewStatus.Resolved
-            });
-            await CreditProviderAsync(inv, payment, ct);
-            await db.SaveChangesAsync(ct);
-            await notifier.NotifyUserAsync(userId, NotificationType.CashConfirmed, "Cash payment settled",
-                $"Cash payment for {inv.Number} ({inv.TotalMinor / 100m:0.00} EGP) was recorded.", $"invoice:{inv.Id}", ct);
-            await NotifyInvoiceCounterpartAsync(inv, NotificationType.PaymentVerified, "Payment received",
-                $"Cash payment for {inv.Number} ({inv.SubtotalMinor / 100m:0.00} EGP net) was credited to your wallet.", ct);
-            return Mappings.Payment(payment);
-        }
 
         var (success, txn, reason) = await gateway.ChargeAsync(token, inv.TotalMinor,
             req.IdempotencyKey ?? payment.Id.ToString(), ct);
@@ -232,21 +207,47 @@ public sealed class PaymentService(
             payment.SettledAt = clock.UtcNow;
             inv.Status = InvoiceStatus.Paid;
             inv.Method = req.Method;
+            inv.CustomerCashConfirmed = false;
+            await SupersedePendingCashAsync(inv, $"Superseded by {req.Method} payment", ct);
+            if (inv.RequestId is not null)
+            {
+                var reqRef = await db.ServiceRequests.FirstOrDefaultAsync(x => x.Id == inv.RequestId, ct);
+                if (reqRef is not null)
+                {
+                    reqRef.PaymentMethod = req.Method;
+                    reqRef.CustomerCashConfirmed = false;
+                }
+            }
             await CreditProviderAsync(inv, payment, ct);
+            var completedReq = await CompleteRequestUponSettlementAsync(inv, $"payment.{req.Method.ToString().ToLowerInvariant()}.settled", userId, ct);
+            await db.SaveChangesAsync(ct);
+
+            var customerDeepLink = inv.RequestId is not null ? $"C15?id={inv.RequestId}" : $"invoice:{inv.Id}";
+            var providerDeepLink = inv.RequestId is not null ? $"request:{inv.RequestId}?done=1" : null;
             await notifier.NotifyUserAsync(userId, NotificationType.PaymentVerified, "Payment successful",
-                $"Invoice {inv.Number} was paid.", $"invoice:{inv.Id}", ct);
-            await NotifyInvoiceCounterpartAsync(inv, NotificationType.PaymentVerified, "Payment received",
-                $"Invoice {inv.Number} ({inv.TotalMinor / 100m:0.00} EGP) was settled.", ct);
+                completedReq?.Status == RequestStatus.Completed
+                    ? $"Invoice {inv.Number} was paid and request {completedReq.Code} is completed."
+                    : $"Invoice {inv.Number} was paid.",
+                customerDeepLink, ct);
+            await NotifyInvoiceCounterpartAsync(inv,
+                completedReq?.Status == RequestStatus.Completed ? NotificationType.StatusCompleted : NotificationType.PaymentVerified,
+                completedReq?.Status == RequestStatus.Completed ? "Payment received — Job completed" : "Payment received",
+                completedReq?.Status == RequestStatus.Completed
+                    ? $"Invoice {inv.Number} ({inv.SubtotalMinor / 100m:0.00} EGP net) was paid and job {completedReq.Code} is completed."
+                    : $"Invoice {inv.Number} ({inv.TotalMinor / 100m:0.00} EGP) was settled.",
+                ct, providerDeepLink);
+            await BroadcastInvoicePartiesAsync(inv, "paid", ct);
+            return Mappings.Payment(payment);
         }
         else
         {
             payment.Status = PaymentStatus.Failed;
             payment.FailureReason = reason;
+            await db.SaveChangesAsync(ct);
             await notifier.NotifyUserAsync(userId, NotificationType.PaymentFailed, "Payment failed",
                 reason ?? "The payment was declined.", $"invoice:{inv.Id}", ct);
+            return Mappings.Payment(payment);
         }
-        await db.SaveChangesAsync(ct);
-        return Mappings.Payment(payment);
     }
 
     private async Task CreditProviderAsync(Invoice inv, Payment? payment, CancellationToken ct)
@@ -277,33 +278,237 @@ public sealed class PaymentService(
         var inv = await db.Invoices.FirstOrDefaultAsync(i => i.Id == invoiceId, ct)
             ?? throw new DomainException("payment.invoice_not_found", "Invoice not found.");
         if (inv.CustomerId != customerId) throw new DomainException("auth.forbidden", "This invoice is not yours.");
-        inv.CustomerCashConfirmed = true;
-        inv.Method ??= PaymentMethodType.Cash;
+        if (inv.Status == InvoiceStatus.Paid) return Mappings.Invoice(inv);
+        await SelectCustomerCashAsync(inv, null, ct);
+        return Mappings.Invoice(inv);
+    }
+
+    public async Task<InvoiceDto> ConfirmCashReceivedForRequestAsync(Guid providerId, Guid requestId, ConfirmCashReceivedRequest? req = null, CancellationToken ct = default)
+    {
+        var r = await db.ServiceRequests.FirstOrDefaultAsync(x => x.Id == requestId, ct)
+            ?? throw new DomainException("request.not_found", "Request not found.");
+        if (r.AssignedProviderId != providerId)
+            throw new DomainException("auth.forbidden", "This request is not assigned to you.");
+        var ensured = await EnsureInvoiceAsync(requestId, ct);
+        return await ConfirmCashReceivedAsync(providerId, ensured.Id, req, ct);
+    }
+
+    public async Task<InvoiceDto> ConfirmCashReceivedAsync(Guid providerId, Guid invoiceId, ConfirmCashReceivedRequest? req = null, CancellationToken ct = default)
+    {
+        var inv = await db.Invoices.FirstOrDefaultAsync(i => i.Id == invoiceId, ct)
+            ?? throw new DomainException("payment.invoice_not_found", "Invoice not found.");
+
+        ServiceRequest? reqEntity = null;
+        if (inv.RequestId is Guid reqId)
+        {
+            reqEntity = await db.ServiceRequests.FirstOrDefaultAsync(x => x.Id == reqId, ct)
+                ?? throw new DomainException("request.not_found", "Request not found.");
+            if (reqEntity.AssignedProviderId != providerId)
+                throw new DomainException("auth.forbidden", "This request is not assigned to you.");
+        }
+        else if (inv.BookingId is Guid bId)
+        {
+            var booking = await db.Bookings.FirstOrDefaultAsync(x => x.Id == bId, ct)
+                ?? throw new DomainException("booking.not_found", "Booking not found.");
+            var center = await db.ServiceCenters.FirstOrDefaultAsync(x => x.Id == booking.CenterId, ct);
+            if (center is null || center.OwnerId != providerId)
+                throw new DomainException("auth.forbidden", "This booking does not belong to your center.");
+        }
+        else
+        {
+            throw new DomainException("auth.forbidden", "You cannot confirm cash receipt for this invoice.");
+        }
+
+        if (inv.Status == InvoiceStatus.Paid)
+        {
+            await CompleteRequestUponSettlementAsync(inv, "payment.cash.provider_confirmed", providerId, ct);
+            await db.SaveChangesAsync(ct);
+            await BroadcastInvoicePartiesAsync(inv, "cash_settled", ct);
+            return Mappings.Invoice(inv);
+        }
+
+        var payment = await db.Payments
+            .Where(p => p.Method == PaymentMethodType.Cash
+                        && ((inv.RequestId != null && p.RequestId == inv.RequestId) || (inv.BookingId != null && p.BookingId == inv.BookingId)))
+            .OrderByDescending(p => p.Status == PaymentStatus.Pending)
+            .ThenByDescending(p => p.CreatedAt)
+            .FirstOrDefaultAsync(ct);
+
+        if (payment is null)
+        {
+            payment = new Payment
+            {
+                RequestId = inv.RequestId,
+                BookingId = inv.BookingId,
+                PayerId = inv.CustomerId,
+                Method = PaymentMethodType.Cash,
+                AmountMinor = inv.TotalMinor,
+                Status = PaymentStatus.Succeeded,
+                SettledAt = clock.UtcNow
+            };
+            db.Payments.Add(payment);
+        }
+        else
+        {
+            payment.Method = PaymentMethodType.Cash;
+            payment.AmountMinor = inv.TotalMinor;
+            payment.Status = PaymentStatus.Succeeded;
+            payment.SettledAt ??= clock.UtcNow;
+        }
+
+        inv.Method = PaymentMethodType.Cash;
         inv.Status = InvoiceStatus.Paid;
+        inv.CustomerCashConfirmed = true;
+
+        if (reqEntity is not null)
+        {
+            reqEntity.PaymentMethod = PaymentMethodType.Cash;
+            reqEntity.CustomerCashConfirmed = true;
+        }
+
+        var collectedMinor = req?.CollectedMinor is > 0 ? req.CollectedMinor.Value : inv.TotalMinor;
+        var review = inv.RequestId is not null
+            ? await db.PaymentReviews.FirstOrDefaultAsync(pr => pr.RequestId == inv.RequestId.Value && pr.Status == PaymentReviewStatus.Pending, ct)
+            : await db.PaymentReviews.FirstOrDefaultAsync(pr => pr.PaymentId == payment.Id && pr.Status == PaymentReviewStatus.Pending, ct);
+        if (review is null)
+        {
+            db.PaymentReviews.Add(new PaymentReview
+            {
+                PaymentId = payment.Id,
+                RequestId = inv.RequestId ?? Guid.Empty,
+                RecordedMinor = inv.TotalMinor,
+                CustomerConfirmedMinor = inv.TotalMinor,
+                ProviderCollectedMinor = collectedMinor,
+                Status = collectedMinor == inv.TotalMinor ? PaymentReviewStatus.Resolved : PaymentReviewStatus.Pending,
+                Note = req?.Note
+            });
+        }
+        else
+        {
+            review.PaymentId = payment.Id;
+            review.RecordedMinor = inv.TotalMinor;
+            if (review.CustomerConfirmedMinor <= 0) review.CustomerConfirmedMinor = inv.TotalMinor;
+            review.ProviderCollectedMinor = collectedMinor;
+            review.Status = collectedMinor == inv.TotalMinor ? PaymentReviewStatus.Resolved : PaymentReviewStatus.Pending;
+            if (!string.IsNullOrWhiteSpace(req?.Note)) review.Note = req!.Note;
+        }
+
+        await CreditProviderAsync(inv, payment, ct);
+        var completedReq = await CompleteRequestUponSettlementAsync(inv, "payment.cash.provider_confirmed", providerId, ct);
+        await db.SaveChangesAsync(ct);
+
+        var customerDeepLink = inv.RequestId is not null ? $"C15?id={inv.RequestId}" : $"invoice:{inv.Id}";
+        var providerDeepLink = inv.RequestId is not null ? $"request:{inv.RequestId}?done=1" : $"invoice:{inv.Id}";
+        var codeLabel = completedReq?.Code ?? reqEntity?.Code ?? inv.Number;
+
+        await notifier.NotifyUserAsync(inv.CustomerId, NotificationType.StatusCompleted, "Cash received — Request completed",
+            $"Your provider confirmed receiving {inv.TotalMinor / 100m:0.00} EGP in cash for {codeLabel}. Your request is now complete.",
+            customerDeepLink, ct);
+        await notifier.NotifyUserAsync(providerId, NotificationType.PaymentVerified, "Cash receipt confirmed",
+            $"Cash payment for {inv.Number} ({inv.SubtotalMinor / 100m:0.00} EGP net) was recorded and job {codeLabel} is completed.",
+            providerDeepLink, ct);
+        await BroadcastInvoicePartiesAsync(inv, "cash_settled", ct);
+
+        return Mappings.Invoice(inv);
+    }
+
+    private async Task<Payment> SelectCustomerCashAsync(Invoice inv, string? idempotencyKey, CancellationToken ct)
+    {
+        var wasAlreadySelected = inv.CustomerCashConfirmed && inv.Method == PaymentMethodType.Cash;
+        inv.Method = PaymentMethodType.Cash;
+        inv.CustomerCashConfirmed = true;
+
+        var payment = await db.Payments
+            .Where(p => p.PayerId == inv.CustomerId
+                        && p.Method == PaymentMethodType.Cash
+                        && p.Status == PaymentStatus.Pending
+                        && ((inv.RequestId != null && p.RequestId == inv.RequestId) || (inv.BookingId != null && p.BookingId == inv.BookingId)))
+            .OrderByDescending(p => p.CreatedAt)
+            .FirstOrDefaultAsync(ct);
+
+        if (payment is null)
+        {
+            payment = new Payment
+            {
+                RequestId = inv.RequestId,
+                BookingId = inv.BookingId,
+                PayerId = inv.CustomerId,
+                Method = PaymentMethodType.Cash,
+                AmountMinor = inv.TotalMinor,
+                Status = PaymentStatus.Pending,
+                IdempotencyKey = idempotencyKey
+            };
+            db.Payments.Add(payment);
+        }
+        else
+        {
+            payment.AmountMinor = inv.TotalMinor;
+            if (string.IsNullOrWhiteSpace(payment.IdempotencyKey) && !string.IsNullOrWhiteSpace(idempotencyKey))
+                payment.IdempotencyKey = idempotencyKey;
+        }
+
+        var review = inv.RequestId is not null
+            ? await db.PaymentReviews.FirstOrDefaultAsync(pr => pr.RequestId == inv.RequestId.Value && pr.Status == PaymentReviewStatus.Pending, ct)
+            : await db.PaymentReviews.FirstOrDefaultAsync(pr => pr.PaymentId == payment.Id && pr.Status == PaymentReviewStatus.Pending, ct);
+        if (review is null)
+        {
+            db.PaymentReviews.Add(new PaymentReview
+            {
+                PaymentId = payment.Id,
+                RequestId = inv.RequestId ?? Guid.Empty,
+                RecordedMinor = inv.TotalMinor,
+                CustomerConfirmedMinor = inv.TotalMinor,
+                ProviderCollectedMinor = 0,
+                Status = PaymentReviewStatus.Pending
+            });
+        }
+        else
+        {
+            review.PaymentId = payment.Id;
+            review.RecordedMinor = inv.TotalMinor;
+            review.CustomerConfirmedMinor = inv.TotalMinor;
+        }
+
+        ServiceRequest? reqEntity = null;
         if (inv.RequestId is not null)
         {
-            var r = await db.ServiceRequests.FirstOrDefaultAsync(x => x.Id == inv.RequestId, ct);
-            if (r is not null)
+            reqEntity = await db.ServiceRequests.FirstOrDefaultAsync(x => x.Id == inv.RequestId, ct);
+            if (reqEntity is not null)
             {
-                r.CustomerCashConfirmed = true;
-                r.PaymentMethod ??= PaymentMethodType.Cash;
-            }
-            var pendingPayment = await db.Payments.FirstOrDefaultAsync(p => p.RequestId == inv.RequestId && p.Status == PaymentStatus.Pending, ct);
-            if (pendingPayment is not null)
-            {
-                pendingPayment.Status = PaymentStatus.Succeeded;
-                pendingPayment.SettledAt = clock.UtcNow;
+                reqEntity.PaymentMethod = PaymentMethodType.Cash;
+                reqEntity.CustomerCashConfirmed = true;
+                if (!wasAlreadySelected)
+                {
+                    db.RequestEvents.Add(new RequestEvent
+                    {
+                        RequestId = reqEntity.Id,
+                        Status = reqEntity.Status,
+                        Note = "payment.cash.selected",
+                        ActorId = inv.CustomerId,
+                        At = clock.UtcNow
+                    });
+                }
             }
         }
-        var review = await db.PaymentReviews.FirstOrDefaultAsync(p => p.RequestId == inv.RequestId && p.Status == PaymentReviewStatus.Pending, ct);
-        if (review is not null) review.CustomerConfirmedMinor = inv.TotalMinor;
-        await CreditProviderAsync(inv, null, ct);
+
         await db.SaveChangesAsync(ct);
-        await notifier.NotifyUserAsync(customerId, NotificationType.CashConfirmed, "Cash confirmed",
-            $"You confirmed cash payment for {inv.Number}.", $"invoice:{inv.Id}", ct);
-        await NotifyInvoiceCounterpartAsync(inv, NotificationType.CashConfirmed, "Cash payment confirmed",
-            $"Customer confirmed cash payment for {inv.Number}.", ct);
-        return Mappings.Invoice(inv);
+
+        if (!wasAlreadySelected)
+        {
+            var codeLabel = reqEntity?.Code ?? inv.Number;
+            var customerDeepLink = inv.RequestId is not null ? $"C15?id={inv.RequestId}" : $"invoice:{inv.Id}";
+            var providerDeepLink = inv.RequestId is not null ? $"request:{inv.RequestId}?collect=1" : $"invoice:{inv.Id}";
+
+            await notifier.NotifyUserAsync(inv.CustomerId, NotificationType.CashConfirmed, "Cash payment selected",
+                $"Cash selected for {codeLabel} ({inv.TotalMinor / 100m:0.00} EGP). Waiting for provider to confirm cash receipt.",
+                customerDeepLink, ct);
+            await NotifyInvoiceCounterpartAsync(inv, NotificationType.CashConfirmed, "Customer selected Cash payment",
+                $"Customer selected Cash ({inv.TotalMinor / 100m:0.00} EGP) for {codeLabel}. Collect the cash and confirm receipt to complete the job.",
+                ct, providerDeepLink);
+        }
+
+        await BroadcastInvoicePartiesAsync(inv, "cash_selected", ct);
+        return payment;
     }
 
     // ---- Stripe Payment Element, Hosted Checkout & Webhook ----
@@ -430,6 +635,9 @@ public sealed class PaymentService(
 
         if (inv.Status == InvoiceStatus.Paid)
         {
+            await CompleteRequestUponSettlementAsync(inv, "payment.stripe.settled", userId, ct);
+            await db.SaveChangesAsync(ct);
+            await BroadcastInvoicePartiesAsync(inv, "stripe_settled", ct);
             var existingPaid = await db.Payments
                 .Where(p => p.PayerId == userId && (p.RequestId == inv.RequestId && inv.RequestId != null || p.BookingId == inv.BookingId && inv.BookingId != null) && p.Status == PaymentStatus.Succeeded)
                 .OrderByDescending(p => p.SettledAt ?? p.CreatedAt)
@@ -518,28 +726,130 @@ public sealed class PaymentService(
 
         inv.Method = PaymentMethodType.Stripe;
         inv.Status = InvoiceStatus.Paid;
+        inv.CustomerCashConfirmed = false;
+
+        await SupersedePendingCashAsync(inv, "Superseded by Stripe payment", ct);
 
         if (inv.RequestId is not null)
         {
-            var reqEntity = await db.ServiceRequests.FirstOrDefaultAsync(x => x.Id == inv.RequestId, ct);
-            if (reqEntity is not null)
+            var reqRef = await db.ServiceRequests.FirstOrDefaultAsync(x => x.Id == inv.RequestId, ct);
+            if (reqRef is not null)
             {
-                reqEntity.PaymentMethod = PaymentMethodType.Stripe;
+                reqRef.PaymentMethod = PaymentMethodType.Stripe;
+                reqRef.CustomerCashConfirmed = false;
             }
         }
 
         await CreditProviderAsync(inv, payment, ct);
+        var completedReq = await CompleteRequestUponSettlementAsync(inv, "payment.stripe.settled", inv.CustomerId, ct);
         await db.SaveChangesAsync(ct);
 
         if (!wasAlreadyPaid)
         {
-            await notifier.NotifyUserAsync(inv.CustomerId, NotificationType.PaymentVerified, "Stripe payment settled",
-                $"Stripe payment for {inv.Number} ({inv.TotalMinor / 100m:0.00} EGP) succeeded.", $"invoice:{inv.Id}", ct);
-            await NotifyInvoiceCounterpartAsync(inv, NotificationType.PaymentVerified, "Stripe payment received",
-                $"Invoice {inv.Number} ({inv.SubtotalMinor / 100m:0.00} EGP net) was paid via Stripe and credited to your wallet.", ct);
+            var customerDeepLink = inv.RequestId is not null ? $"C15?id={inv.RequestId}" : $"invoice:{inv.Id}";
+            var providerDeepLink = inv.RequestId is not null ? $"request:{inv.RequestId}?done=1" : null;
+            var codeLabel = completedReq?.Code ?? inv.Number;
+
+            await notifier.NotifyUserAsync(inv.CustomerId, NotificationType.PaymentVerified, "Stripe payment confirmed — Request completed",
+                completedReq?.Status == RequestStatus.Completed
+                    ? $"Stripe payment for {inv.Number} ({inv.TotalMinor / 100m:0.00} EGP) succeeded. Request {codeLabel} is now complete."
+                    : $"Stripe payment for {inv.Number} ({inv.TotalMinor / 100m:0.00} EGP) succeeded.",
+                customerDeepLink, ct);
+            await NotifyInvoiceCounterpartAsync(inv, NotificationType.StatusCompleted, "Customer paid via Stripe — Job completed",
+                completedReq?.Status == RequestStatus.Completed
+                    ? $"Invoice {inv.Number} ({inv.SubtotalMinor / 100m:0.00} EGP net) was paid via Stripe and credited to your wallet. Job {codeLabel} is now completed."
+                    : $"Invoice {inv.Number} ({inv.SubtotalMinor / 100m:0.00} EGP net) was paid via Stripe and credited to your wallet.",
+                ct, providerDeepLink);
         }
 
+        await BroadcastInvoicePartiesAsync(inv, "stripe_settled", ct);
         return payment;
+    }
+
+    private async Task<ServiceRequest?> CompleteRequestUponSettlementAsync(Invoice inv, string eventNote, Guid? actorId, CancellationToken ct)
+    {
+        if (inv.RequestId is not Guid reqId) return null;
+        var r = await db.ServiceRequests.FirstOrDefaultAsync(x => x.Id == reqId, ct);
+        if (r is null) return null;
+
+        if (r.AssignedProviderId is not null
+            && r.Status is not (RequestStatus.Completed or RequestStatus.Cancelled or RequestStatus.Searching or RequestStatus.Offered or RequestStatus.NoProviders))
+        {
+            r.Status = StateMachines.Request.Transition(r.Status, RequestStatus.Completed);
+            r.CompletedAt ??= clock.UtcNow;
+            var prof = await db.ProviderProfiles.FirstOrDefaultAsync(p => p.UserId == r.AssignedProviderId.Value, ct);
+            if (prof is not null) prof.CompletedJobs++;
+            db.RequestEvents.Add(new RequestEvent
+            {
+                RequestId = r.Id,
+                Status = RequestStatus.Completed,
+                Note = eventNote,
+                ActorId = actorId,
+                At = clock.UtcNow
+            });
+        }
+        return r;
+    }
+
+    private async Task SupersedePendingCashAsync(Invoice inv, string reason, CancellationToken ct)
+    {
+        var pendingCash = await db.Payments
+            .Where(p => p.Method == PaymentMethodType.Cash
+                        && p.Status == PaymentStatus.Pending
+                        && ((inv.RequestId != null && p.RequestId == inv.RequestId) || (inv.BookingId != null && p.BookingId == inv.BookingId)))
+            .ToListAsync(ct);
+        foreach (var p in pendingCash)
+        {
+            p.Status = PaymentStatus.Failed;
+            p.FailureReason = reason;
+        }
+        if (inv.RequestId is Guid reqId)
+        {
+            var pendingReviews = await db.PaymentReviews
+                .Where(pr => pr.RequestId == reqId && pr.Status == PaymentReviewStatus.Pending)
+                .ToListAsync(ct);
+            foreach (var pr in pendingReviews)
+            {
+                pr.Status = PaymentReviewStatus.Resolved;
+                pr.Note = reason;
+            }
+        }
+    }
+
+    private async Task BroadcastInvoicePartiesAsync(Invoice inv, string state, CancellationToken ct)
+    {
+        var payload = new
+        {
+            invoiceId = inv.Id,
+            requestId = inv.RequestId,
+            bookingId = inv.BookingId,
+            status = inv.Status.ToString(),
+            method = inv.Method?.ToString(),
+            customerCashConfirmed = inv.CustomerCashConfirmed,
+            state
+        };
+        await notifier.BroadcastUserEventAsync(inv.CustomerId, "payment.updated", payload, ct);
+        if (inv.RequestId is Guid reqId)
+        {
+            var r = await db.ServiceRequests.FirstOrDefaultAsync(x => x.Id == reqId, ct);
+            var reqPayload = new { requestId = reqId, status = r?.Status.ToString(), invoiceStatus = inv.Status.ToString(), method = inv.Method?.ToString() };
+            await notifier.BroadcastUserEventAsync(inv.CustomerId, "request.updated", reqPayload, ct);
+            if (r?.AssignedProviderId is Guid provId)
+            {
+                await notifier.BroadcastUserEventAsync(provId, "payment.updated", payload, ct);
+                await notifier.BroadcastUserEventAsync(provId, "request.updated", reqPayload, ct);
+            }
+        }
+        else if (inv.BookingId is Guid bId)
+        {
+            var b = await db.Bookings.FirstOrDefaultAsync(x => x.Id == bId, ct);
+            if (b is not null)
+            {
+                var c = await db.ServiceCenters.FirstOrDefaultAsync(x => x.Id == b.CenterId, ct);
+                if (c is not null)
+                    await notifier.BroadcastUserEventAsync(c.OwnerId, "payment.updated", payload, ct);
+            }
+        }
     }
 
     private async Task<Payment> FindOrCreateStripePaymentAsync(Invoice inv, string transactionId, CancellationToken ct)
@@ -575,13 +885,13 @@ public sealed class PaymentService(
         return payment;
     }
 
-    private async Task NotifyInvoiceCounterpartAsync(Invoice inv, NotificationType type, string title, string body, CancellationToken ct)
+    private async Task NotifyInvoiceCounterpartAsync(Invoice inv, NotificationType type, string title, string body, CancellationToken ct, string? deepLinkOverride = null)
     {
         if (inv.RequestId is not null)
         {
             var r = await db.ServiceRequests.FirstOrDefaultAsync(x => x.Id == inv.RequestId, ct);
             if (r?.AssignedProviderId is not null)
-                await notifier.NotifyUserAsync(r.AssignedProviderId.Value, type, title, body, $"request:{r.Id}", ct);
+                await notifier.NotifyUserAsync(r.AssignedProviderId.Value, type, title, body, deepLinkOverride ?? $"request:{r.Id}", ct);
         }
         else if (inv.BookingId is not null)
         {
@@ -590,7 +900,7 @@ public sealed class PaymentService(
             {
                 var c = await db.ServiceCenters.FirstOrDefaultAsync(x => x.Id == b.CenterId, ct);
                 if (c is not null)
-                    await notifier.NotifyUserAsync(c.OwnerId, type, title, body, $"booking:{b.Id}", ct);
+                    await notifier.NotifyUserAsync(c.OwnerId, type, title, body, deepLinkOverride ?? $"booking:{b.Id}", ct);
             }
         }
     }

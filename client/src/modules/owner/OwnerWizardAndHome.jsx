@@ -413,24 +413,36 @@ function HomeScreen() {
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() =>
+                onClick={() => {
+                  const hasAssigned = Boolean(activeReq.assignedProviderId || activeReq.providerId);
+                  if (activeReq.status === 'AwaitingPayment') {
+                    go(
+                      activeReq.customerCashConfirmed || activeReq.invoiceMethod === 'Cash' ? 'C15' : 'C14',
+                      { id: activeReq.id }
+                    );
+                    return;
+                  }
                   go(
-                    activeReq.providerId
+                    hasAssigned
                       ? (activeReq.kind === 'Mechanic' ? 'C12' : 'C11')
                       : 'C09',
                     { id: activeReq.id }
-                  )
-                }
+                  );
+                }}
                 className="flex-1 py-2 px-3 rounded-xl text-xs font-bold text-white"
                 style={{ backgroundColor: c.accent }}
               >
-                {activeReq.pendingProviderId && !activeReq.providerId
+                {activeReq.status === 'AwaitingPayment'
+                  ? (activeReq.customerCashConfirmed || activeReq.invoiceMethod === 'Cash'
+                      ? t('Awaiting Provider Cash Confirmation →', 'بانتظار تأكيد استلام الكاش ←')
+                      : t('Complete Payment Now →', 'إتمام الدفع الآن ←'))
+                  : activeReq.pendingProviderId && !(activeReq.assignedProviderId || activeReq.providerId)
                   ? t('Confirm Provider Now →', 'تأكيد الفني الآن ←')
-                  : activeReq.providerId
+                  : (activeReq.assignedProviderId || activeReq.providerId)
                   ? t('Track Live →', 'تتبع مباشر ←')
                   : t('View Matched Providers →', 'عرض مقدمي الخدمة ←')}
               </button>
-              {activeReq.providerId && (
+              {(activeReq.assignedProviderId || activeReq.providerId) && (
                 <button
                   type="button"
                   onClick={() => go('SH01', { requestId: activeReq.id })}
@@ -2928,7 +2940,7 @@ export const C27 = (props) => <OffersListScreen isMechanic={true} {...props} />;
 // ---------------------------------------------------------------------------
 function LiveTrackingScreen({ mode = 'tow', params, code }) {
   const { t, isAr } = usePrefs();
-  const { go, replace, back, updateFlow } = useNav();
+  const { go, replace, back, updateFlow, clearFlow } = useNav();
   const c = useColors();
   const { req, reqId, isLoading } = useActiveRequest(params);
   const { data: invoice } = useInvoiceForRequest(reqId);
@@ -2960,12 +2972,20 @@ function LiveTrackingScreen({ mode = 'tow', params, code }) {
   const defaultPickLon = 31.2357;
   const statusStr = String(req?.status || (mode === 'arrived' ? 'Arrived' : 'Searching'));
   const isTow = (req?.kind || (mode === 'mechanic' ? 'Mechanic' : 'Tow')) === 'Tow';
-  const isPaid = invoice?.status === 'Paid';
+  const isPaid = invoice?.status === 'Paid' || req?.invoiceStatus === 'Paid';
+  const isCashPendingProvider =
+    !isPaid &&
+    Boolean(
+      invoice?.customerCashConfirmed ||
+      req?.customerCashConfirmed ||
+      invoice?.method === 'Cash' ||
+      req?.invoiceMethod === 'Cash'
+    );
 
   const canReviewQuote = !isTow
     ? ['Arrived', 'QuotePending', 'Disputed'].includes(statusStr) || mode === 'arrived'
     : ['QuotePending', 'Disputed'].includes(statusStr);
-  const canPay = !isPaid && ['AwaitingPayment', 'Completed'].includes(statusStr);
+  const canPay = !isPaid && !isCashPendingProvider && ['AwaitingPayment', 'Completed'].includes(statusStr);
   const canViewReceipt = isPaid || statusStr === 'Completed';
   const canCancel = ['Searching', 'Offered', 'Accepted', 'EnRoute'].includes(statusStr);
 
@@ -3078,6 +3098,34 @@ function LiveTrackingScreen({ mode = 'tow', params, code }) {
 
         {/* Next Contextual Actions */}
         <div className="space-y-2">
+          {isCashPendingProvider && (
+            <>
+              <Banner
+                tone="warning"
+                title={t('Cash Selected — Awaiting Provider Confirmation', 'تم اختيار الكاش — بانتظار تأكيد مقدم الخدمة')}
+                subtitle={t(
+                  'Your provider sees that you chose Cash and must confirm receiving the amount to close this request.',
+                  'يظهر لمقدم الخدمة أنك اخترت الدفع نقداً، ويجب أن يؤكد استلام المبلغ لإغلاق الطلب.'
+                )}
+              />
+              <PrimaryButton onClick={() => go('C15', { id: reqId })}>
+                {t('View Cash Confirmation Status →', 'متابعة تأكيد استلام الكاش ←')}
+              </PrimaryButton>
+              <SecondaryButton onClick={() => go('C14', { id: reqId, method: 'Stripe' })}>
+                {t('Or Pay Instantly via Stripe', 'أو ادفع فوراً عبر Stripe')}
+              </SecondaryButton>
+            </>
+          )}
+          {canViewReceipt && !canPay && !isCashPendingProvider && (
+            <Banner
+              tone="success"
+              title={t('Request Completed & Closed', 'تم إتمام وإغلاق الطلب بنجاح')}
+              subtitle={t(
+                'Payment is settled and your request is closed. Rating is optional.',
+                'تم تسوية الدفعة وإغلاق الطلب. تقييم التجربة اختياري.'
+              )}
+            />
+          )}
           {canReviewQuote && (
             <PrimaryButton onClick={() => go('C13', { id: reqId })}>
               {isTow ? t('Review Tow Fare Estimate', 'مراجعة تسعيرة الونش') : t('Review Repair Quote', 'مراجعة عرض السعر')}
@@ -3088,10 +3136,20 @@ function LiveTrackingScreen({ mode = 'tow', params, code }) {
               {t('Proceed to Payment', 'الانتقال للدفع')}
             </PrimaryButton>
           )}
-          {canViewReceipt && !canPay && (
-            <PrimaryButton onClick={() => go('C15', { id: reqId })}>
-              {t('View Paid Receipt & Rate Trip →', 'عرض الإيصال المسدد وتقييم الرحلة ←')}
-            </PrimaryButton>
+          {canViewReceipt && !canPay && !isCashPendingProvider && (
+            <>
+              <PrimaryButton onClick={() => go('C15', { id: reqId })}>
+                {t('View Paid Receipt →', 'عرض الإيصال المسدد ←')}
+              </PrimaryButton>
+              <SecondaryButton
+                onClick={() => {
+                  clearFlow();
+                  go('C02');
+                }}
+              >
+                {t('Done · Back to Home', 'تم · العودة للرئيسية')}
+              </SecondaryButton>
+            </>
           )}
           {canCancel && (
             <SecondaryButton onClick={() => go('C29', { id: reqId })}>
@@ -3311,11 +3369,19 @@ export function C14({ params }) {
 
   const stripeEnabled = stripeCfg?.enabled !== false;
   const totalMinor = invoice?.totalMinor ?? req?.quoteMinor ?? req?.estimateMinor ?? 0;
-  const isPaid = invoice?.status === 'Paid';
+  const isPaid = invoice?.status === 'Paid' || req?.invoiceStatus === 'Paid';
+  const isCashPendingProvider =
+    !isPaid &&
+    Boolean(
+      invoice?.customerCashConfirmed ||
+      req?.customerCashConfirmed ||
+      invoice?.method === 'Cash' ||
+      req?.invoiceMethod === 'Cash'
+    );
 
   const handlePayNow = async () => {
     setErr('');
-    if (!invoice?.id || isPaid) {
+    if (!invoice?.id || isPaid || isCashPendingProvider) {
       go('C15', { id: reqId, invoiceId: invoice?.id });
       return;
     }
@@ -3328,6 +3394,7 @@ export function C14({ params }) {
         go('C35', { id: reqId, failureReason: payment.failureReason });
         return;
       }
+      await refetchInvoice?.();
       go('C15', { id: reqId, invoiceId: invoice.id });
     } catch (ex) {
       if (ex?.status === 409 || /paid|settled/i.test(String(ex?.message || ''))) {
@@ -3396,7 +3463,7 @@ export function C14({ params }) {
               </div>
             </div>
             <span data-testid="invoice-status">
-              <StatusBadge status={isPaid ? 'Paid' : (invoice?.status || 'Unpaid')} />
+              <StatusBadge status={isPaid ? 'Paid' : isCashPendingProvider ? 'Pending' : (invoice?.status || 'Unpaid')} />
             </span>
           </div>
           <div className="text-xs mt-1" style={{ color: c.text2 }}>
@@ -3408,8 +3475,8 @@ export function C14({ params }) {
           <>
             <Banner
               tone="success"
-              title={t('Invoice Already Paid', 'تم سداد هذه الفاتورة بالفعل')}
-              subtitle={t('Payment has been settled. Open your digital receipt below.', 'تم تسوية المبلغ بنجاح. يمكنك عرض الإيصال الضريبي أدناه.')}
+              title={t('Invoice Already Paid — Request Completed', 'تم سداد الفاتورة وإغلاق الطلب')}
+              subtitle={t('Payment has been settled and your request is closed. Rating is optional.', 'تمت تسوية المبلغ وإغلاق الطلب. تقييم التجربة اختياري.')}
             />
             <PrimaryButton testId="screen-primary" onClick={() => go('C15', { id: reqId, invoiceId: invoice?.id })}>
               {t('View Paid Receipt →', 'عرض الإيصال المسدد ←')}
@@ -3417,6 +3484,16 @@ export function C14({ params }) {
           </>
         ) : (
           <>
+            {isCashPendingProvider && (
+              <Banner
+                tone="warning"
+                title={t('Cash Selected — Awaiting Provider Receipt Confirmation', 'تم اختيار الكاش — بانتظار تأكيد مقدم الخدمة')}
+                subtitle={t(
+                  'Your provider has been notified that you selected Cash and must confirm receiving the money. You can also pay immediately via Stripe below.',
+                  'تم إشعار مقدم الخدمة باختيارك للدفع كاش ويجب أن يؤكد استلام المبلغ لإغلاق الطلب، أو يمكنك الدفع فوراً عبر Stripe أدناه.'
+                )}
+              />
+            )}
             <Card>
               <div className="text-xs font-bold uppercase tracking-wider mb-3" style={{ color: c.text3 }}>
                 {t('Choose How to Pay', 'اختر طريقة السداد')}
@@ -3519,8 +3596,10 @@ export function C14({ params }) {
             ) : (
               <PrimaryButton testId="screen-primary" onClick={handlePayNow} disabled={payMut.isPending}>
                 {payMut.isPending
-                  ? t('Processing Payment...', 'جارٍ معالجة الدفع...')
-                  : `${t('Confirm & Pay Cash', 'تأكيد وسداد نقداً')} ${egp(totalMinor, isAr)}`}
+                  ? t('Notifying Provider...', 'جارٍ إشعار مقدم الخدمة...')
+                  : isCashPendingProvider
+                  ? t('View Cash Confirmation Status →', 'متابعة تأكيد استلام الكاش ←')
+                  : `${t('Select Cash & Notify Provider', 'اختيار الدفع كاش وإشعار مقدم الخدمة')} (${egp(totalMinor, isAr)})`}
               </PrimaryButton>
             )}
           </>
@@ -3624,11 +3703,19 @@ export function C34({ params }) {
   const [err, setErr] = useState('');
 
   const totalMinor = invoice?.totalMinor ?? req?.quoteMinor ?? req?.estimateMinor ?? 0;
-  const isPaid = invoice?.status === 'Paid';
+  const isPaid = invoice?.status === 'Paid' || req?.invoiceStatus === 'Paid';
+  const isCashPendingProvider =
+    !isPaid &&
+    Boolean(
+      invoice?.customerCashConfirmed ||
+      req?.customerCashConfirmed ||
+      invoice?.method === 'Cash' ||
+      req?.invoiceMethod === 'Cash'
+    );
 
   const handlePayNow = async () => {
     setErr('');
-    if (!invoice?.id || isPaid) {
+    if (!invoice?.id || isPaid || isCashPendingProvider) {
       go('C15', { id: reqId, invoiceId: invoice?.id });
       return;
     }
@@ -3673,10 +3760,21 @@ export function C34({ params }) {
                 </div>
               </div>
               <span data-testid="invoice-status">
-                <StatusBadge status={isPaid ? 'Paid' : (invoice?.status || 'Unpaid')} />
+                <StatusBadge status={isPaid ? 'Paid' : isCashPendingProvider ? 'Pending' : (invoice?.status || 'Unpaid')} />
               </span>
             </div>
           </Card>
+        )}
+
+        {hasCheckoutContext && isCashPendingProvider && (
+          <Banner
+            tone="warning"
+            title={t('Cash Selected — Awaiting Provider Confirmation', 'تم اختيار الكاش — بانتظار تأكيد مقدم الخدمة')}
+            subtitle={t(
+              'Waiting for your provider to confirm cash receipt, or pay online via Stripe below.',
+              'بانتظار تأكيد مقدم الخدمة لاستلام الكاش، أو ادفع فوراً عبر Stripe أدناه.'
+            )}
+          />
         )}
 
         <Card>
@@ -3795,8 +3893,10 @@ export function C34({ params }) {
               </PrimaryButton>
               <SecondaryButton onClick={handlePayNow} disabled={payMut.isPending}>
                 {payMut.isPending
-                  ? t('Processing Payment...', 'جارٍ معالجة الدفع...')
-                  : `${t('Pay Cash Now', 'ادفع نقداً الآن')} (${egp(totalMinor, isAr)})`}
+                  ? t('Notifying Provider...', 'جارٍ إشعار مقدم الخدمة...')
+                  : isCashPendingProvider
+                  ? t('View Cash Confirmation Status →', 'متابعة تأكيد استلام الكاش ←')
+                  : `${t('Select Cash Payment', 'اختيار الدفع نقداً (كاش)')} (${egp(totalMinor, isAr)})`}
               </SecondaryButton>
             </>
           )}
@@ -3846,13 +3946,13 @@ export function C35({ params }) {
 // ---------------------------------------------------------------------------
 export function C15({ params }) {
   const { t, isAr } = usePrefs();
-  const { go, back } = useNav();
+  const { go, back, clearFlow } = useNav();
   const c = useColors();
   const qc = useQueryClient();
   const { req, reqId } = useActiveRequest(params);
   const { data: invoice, refetch } = useInvoiceForRequest(reqId);
   const confirmCashMut = useConfirmCash(invoice?.id);
-  const [cashConfirmed, setCashConfirmed] = useState(false);
+  const [cashSelectedLocal, setCashSelectedLocal] = useState(false);
   const [stripeVerifying, setStripeVerifying] = useState(false);
 
   useEffect(() => {
@@ -3874,7 +3974,11 @@ export function C15({ params }) {
       .then(async () => {
         if (!active) return;
         await qc.invalidateQueries({ queryKey: k.invoices });
-        if (reqId) await qc.invalidateQueries({ queryKey: ['invoices', 'request', reqId] });
+        await qc.invalidateQueries({ queryKey: k.requests });
+        if (reqId) {
+          await qc.invalidateQueries({ queryKey: ['invoices', 'request', reqId] });
+          await qc.invalidateQueries({ queryKey: ['requests', reqId] });
+        }
         await refetch?.();
       })
       .catch(() => {})
@@ -3889,16 +3993,25 @@ export function C15({ params }) {
   const total = invoice?.totalMinor ?? req?.quoteMinor ?? req?.estimateMinor ?? 0;
   const fee = invoice?.serviceFeeMinor ?? 0;
   const subtotal = invoice?.subtotalMinor ?? Math.max(0, total - fee);
-  const isPaid = invoice?.status === 'Paid' || invoice?.customerCashConfirmed || cashConfirmed;
+  const isPaid = invoice?.status === 'Paid' || req?.invoiceStatus === 'Paid';
+  const isCashPendingProvider =
+    !isPaid &&
+    Boolean(
+      invoice?.customerCashConfirmed ||
+      req?.customerCashConfirmed ||
+      invoice?.method === 'Cash' ||
+      req?.invoiceMethod === 'Cash' ||
+      cashSelectedLocal
+    );
 
   const handleConfirmCash = async () => {
     if (invoice?.id) {
       try {
         await confirmCashMut.mutateAsync();
-        await refetch();
+        await refetch?.();
       } catch {}
     }
-    setCashConfirmed(true);
+    setCashSelectedLocal(true);
   };
 
   return (
@@ -3916,7 +4029,7 @@ export function C15({ params }) {
               </div>
             </div>
             <span data-testid="invoice-status">
-              <StatusBadge status={isPaid ? 'Paid' : (invoice?.status || 'Unpaid')} />
+              <StatusBadge status={isPaid ? 'Paid' : isCashPendingProvider ? 'Pending' : (invoice?.status || 'Unpaid')} />
             </span>
           </div>
 
@@ -3927,11 +4040,19 @@ export function C15({ params }) {
               <span style={{ color: c.text2 }}>{t('Request Code', 'رقم الطلب')}</span>
               <span className="font-mono font-bold" style={{ color: c.text }}>{req?.code || '—'}</span>
             </div>
-            {invoice?.method && (
+            <div className="flex justify-between">
+              <span style={{ color: c.text2 }}>{t('Request Status', 'حالة الطلب')}</span>
+              <span className="font-bold" style={{ color: isPaid || req?.status === 'Completed' ? c.success : c.text }}>
+                {isPaid || req?.status === 'Completed'
+                  ? t('Completed & Closed', 'مكتمل ومغلق')
+                  : formatLabel(req?.status || 'AwaitingPayment', isAr)}
+              </span>
+            </div>
+            {(invoice?.method || req?.invoiceMethod) && (
               <div className="flex justify-between">
                 <span style={{ color: c.text2 }}>{t('Payment Method', 'وسيلة الدفع')}</span>
                 <span className="font-bold" data-testid="receipt-payment-method" style={{ color: c.text }}>
-                  {formatLabel(invoice.method, isAr)}
+                  {formatLabel(invoice?.method || req?.invoiceMethod, isAr)}
                 </span>
               </div>
             )}
@@ -3958,26 +4079,67 @@ export function C15({ params }) {
           />
         )}
 
-        {!isPaid && !stripeVerifying && (
-          <SecondaryButton onClick={handleConfirmCash} disabled={confirmCashMut.isPending}>
-            {confirmCashMut.isPending ? t('Confirming...', 'جارٍ التأكيد...') : t('Confirm Cash Handed to Provider', 'تأكيد تسليم المبلغ نقداً لمقدم الخدمة')}
-          </SecondaryButton>
+        {!isPaid && !stripeVerifying && isCashPendingProvider && (
+          <div className="space-y-2" data-testid="cash-awaiting-provider-banner">
+            <Banner
+              tone="warning"
+              title={t('⏳ Cash Selected — Waiting for Provider Confirmation', '⏳ تم اختيار الكاش — بانتظار تأكيد مقدم الخدمة لاستلام المبلغ')}
+              subtitle={t(
+                'Your provider now sees that you selected Cash and must confirm that the money reached them to close the request. This page updates automatically.',
+                'يظهر الآن للطرف الثاني أنك اخترت الدفع كاش، ويجب أن يؤكد وصول المبلغ إليه لإغلاق الطلب. تتحدث هذه الصفحة تلقائياً فور تأكيده.'
+              )}
+            />
+            <PrimaryButton testId="screen-primary" onClick={() => go('C14', { id: reqId, method: 'Stripe' })}>
+              {t('Or Pay Instantly via Stripe Instead', 'أو ادفع فوراً عبر Stripe بدلاً من الانتظار')}
+            </PrimaryButton>
+          </div>
+        )}
+
+        {!isPaid && !stripeVerifying && !isCashPendingProvider && (
+          <div className="space-y-2">
+            <PrimaryButton testId="screen-primary" onClick={() => go('C14', { id: reqId })}>
+              {t('Choose Payment Method (Stripe or Cash)', 'اختر وسيلة الدفع (Stripe أو كاش)')}
+            </PrimaryButton>
+            <SecondaryButton onClick={handleConfirmCash} disabled={confirmCashMut.isPending}>
+              {confirmCashMut.isPending
+                ? t('Notifying Provider...', 'جارٍ إشعار مقدم الخدمة...')
+                : t('Select Cash & Notify Provider', 'اختيار الدفع نقداً وإشعار مقدم الخدمة')}
+            </SecondaryButton>
+          </div>
         )}
 
         {isPaid && (
-          <Banner
-            tone="success"
-            title={
-              invoice?.method === 'Stripe'
-                ? t('Paid securely via Stripe', 'تم سداد الفاتورة بنجاح عبر Stripe')
-                : t('Payment settled', 'تم سداد الفاتورة بنجاح')
-            }
-          />
-        )}
+          <>
+            <Banner
+              tone="success"
+              title={
+                (invoice?.method || req?.invoiceMethod) === 'Stripe'
+                  ? t('Paid via Stripe — Request Closed & Completed', 'تم الدفع عبر Stripe وإغلاق الطلب بنجاح')
+                  : t('Cash Confirmed by Provider — Request Closed & Completed', 'أكد مقدم الخدمة استلام الكاش وتم إغلاق الطلب')
+              }
+              subtitle={t(
+                'Your service request is completely closed. Rating your trip below is optional.',
+                'انتهت العملية وأُغلق الطلب بالكامل. تقييم الرحلة أدناه اختياري وليس شرطاً لإغلاق الطلب.'
+              )}
+            />
 
-        <PrimaryButton testId="screen-primary" onClick={() => go('C16', { id: reqId, providerId: req?.assignedProviderId })}>
-          {t('Rate Your Trip ⭐', 'قيّم رحلتك وتجربتك ⭐')}
-        </PrimaryButton>
+            <PrimaryButton
+              testId="screen-primary"
+              onClick={() => {
+                clearFlow();
+                go('C02');
+              }}
+            >
+              {t('Done · Back to Home', 'تم · العودة للرئيسية')}
+            </PrimaryButton>
+
+            <SecondaryButton
+              onClick={() => go('C16', { id: reqId, providerId: req?.assignedProviderId })}
+            >
+              {t('Rate Your Trip (Optional) ⭐', 'قيّم رحلتك وتجربتك (اختياري) ⭐')}
+            </SecondaryButton>
+          </>
+        )}
       </div>
     </div>
   );
@@ -3988,7 +4150,7 @@ export function C15({ params }) {
 // ---------------------------------------------------------------------------
 export function C16({ params }) {
   const { t, isAr } = usePrefs();
-  const { go, back } = useNav();
+  const { go, back, clearFlow } = useNav();
   const c = useColors();
   const qc = useQueryClient();
   const { req, reqId } = useActiveRequest(params);
@@ -4068,8 +4230,11 @@ export function C16({ params }) {
             <div className="text-base font-extrabold" style={{ color: c.text }}>
               {t('How was your service today?', 'كيف كانت خدمة الإنقاذ اليوم؟')}
             </div>
-            <div className="text-xs mt-0.5 mb-3" style={{ color: c.text2 }}>
+            <div className="text-xs mt-0.5 mb-1" style={{ color: c.text2 }}>
               {req?.providerName || t('Assigned Provider', 'مقدم الخدمة')} {req?.code ? `• ${req.code}` : ''}
+            </div>
+            <div className="text-[11px] font-semibold mb-3" style={{ color: c.success }}>
+              {t('✓ Request already closed — rating is optional', '✓ تم إغلاق الطلب بالفعل — التقييم اختياري')}
             </div>
 
             {/* Interactive 1-5 Star Buttons */}
@@ -4099,7 +4264,7 @@ export function C16({ params }) {
               <ToggleSwitch checked={recommend} onChange={setRecommend} testId="toggle-recommend" />
             </div>
 
-            <div className="mt-4">
+            <div className="mt-4 space-y-2">
               <PrimaryButton testId="screen-primary" onClick={handleRateSubmit} disabled={submitting || stars < 1}>
                 {submitting
                   ? t('Submitting Review...', 'جارٍ إرسال التقييم...')
@@ -4107,6 +4272,14 @@ export function C16({ params }) {
                   ? t(`Submit ${stars}-Star Review`, `إرسال تقييم (${stars} نجوم)`)
                   : t('Submit Review', 'إرسال التقييم')}
               </PrimaryButton>
+              <SecondaryButton
+                onClick={() => {
+                  clearFlow();
+                  go('C02');
+                }}
+              >
+                {t('Skip Rating & Return Home', 'تخطي التقييم والعودة للرئيسية')}
+              </SecondaryButton>
             </div>
           </Card>
         )}
@@ -4140,7 +4313,7 @@ export function C16({ params }) {
 
 export function C41({ params }) {
   const { t } = usePrefs();
-  const { go, back } = useNav();
+  const { go, back, clearFlow } = useNav();
   const c = useColors();
 
   return (
@@ -4157,7 +4330,12 @@ export function C41({ params }) {
           <p className="text-xs mt-1 mb-5" style={{ color: c.text2 }}>
             {t('Your review helps keep FixNGo roadside providers safe, reliable and accountable across Egypt.', 'يساعد تقييمك في الحفاظ على جودة وأمان خدمات فيكس آند جو في جميع أنحاء مصر.')}
           </p>
-          <PrimaryButton onClick={() => go('C02')}>
+          <PrimaryButton
+            onClick={() => {
+              clearFlow();
+              go('C02');
+            }}
+          >
             {t('Go to Home', 'الانتقال للرئيسية')}
           </PrimaryButton>
         </Card>

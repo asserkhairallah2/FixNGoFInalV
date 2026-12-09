@@ -68,15 +68,18 @@ public sealed class StripeIntegrationTests(ApiTestHost host)
     [Fact]
     public async Task Stripe_Intent_Confirm_And_Idempotent_Hmac_Webhook_Settle_Invoice_And_Credit_Wallet_Once()
     {
+        Guid requestId = Guid.Empty;
         Guid invoiceId = Guid.Empty;
         string invoiceNumber = string.Empty;
         var mechanicId = host.Id(ApiTestHost.Mechanic);
         var ownerId = host.Id(ApiTestHost.Owner);
+        int jobsBefore = 0;
 
         long walletBefore = await host.WithDb(db =>
         {
             var w = db.Wallets.FirstOrDefault(x => x.UserId == mechanicId);
             var sum = w is null ? 0L : db.WalletEntries.Where(e => e.WalletId == w.Id).Sum(e => e.AmountMinor);
+            jobsBefore = db.ProviderProfiles.FirstOrDefault(p => p.UserId == mechanicId)?.CompletedJobs ?? 0;
             return Task.FromResult(sum);
         });
 
@@ -111,6 +114,7 @@ public sealed class StripeIntegrationTests(ApiTestHost host)
             };
             db.Invoices.Add(inv);
             await db.SaveChangesAsync();
+            requestId = req.Id;
             invoiceId = inv.Id;
             invoiceNumber = inv.Number;
         });
@@ -170,9 +174,111 @@ public sealed class StripeIntegrationTests(ApiTestHost host)
             inv.Status.Should().Be(InvoiceStatus.Paid);
             inv.Method.Should().Be(PaymentMethodType.Stripe);
 
+            var req = db.ServiceRequests.First(x => x.Id == requestId);
+            req.Status.Should().Be(RequestStatus.Completed, "Stripe payment must automatically close/complete the request without requiring a rating");
+            req.CompletedAt.Should().NotBeNull();
+            req.PaymentMethod.Should().Be(PaymentMethodType.Stripe);
+
+            var prof = db.ProviderProfiles.FirstOrDefault(p => p.UserId == mechanicId);
+            if (prof is not null)
+                prof.CompletedJobs.Should().Be(jobsBefore + 1, "completed jobs must increment exactly once across webhook + confirm");
+
+            db.Notifications.Any(n => n.UserId == mechanicId && n.Type == NotificationType.StatusCompleted && n.DeepLink == $"request:{requestId}?done=1")
+                .Should().BeTrue("provider must receive real-time completion notification when customer pays via Stripe");
+
             var w = db.Wallets.First(x => x.UserId == mechanicId);
             var afterBalance = db.WalletEntries.Where(e => e.WalletId == w.Id).Sum(e => e.AmountMinor);
             (afterBalance - walletBefore).Should().Be(30000, "provider net subtotal must be credited exactly once");
+            await Task.CompletedTask;
+        });
+    }
+
+    [Fact]
+    public async Task Customer_Selecting_Cash_Then_Switching_To_Stripe_Supersedes_Cash_Completes_Request_And_Credits_Once()
+    {
+        Guid requestId = Guid.Empty;
+        Guid invoiceId = Guid.Empty;
+        var mechanicId = host.Id(ApiTestHost.Mechanic);
+        var ownerId = host.Id(ApiTestHost.Owner);
+
+        long walletBefore = await host.WithDb(db =>
+        {
+            var w = db.Wallets.FirstOrDefault(x => x.UserId == mechanicId);
+            var sum = w is null ? 0L : db.WalletEntries.Where(e => e.WalletId == w.Id).Sum(e => e.AmountMinor);
+            return Task.FromResult(sum);
+        });
+
+        await host.WithDb(async db =>
+        {
+            var st = db.ServiceTypes.First(s => s.Kind == RequestKind.Mechanic);
+            var req = new ServiceRequest
+            {
+                Code = "MR-SWCH-" + Random.Shared.Next(1000, 9999),
+                CustomerId = ownerId,
+                AssignedProviderId = mechanicId,
+                ServiceTypeId = st.Id,
+                Kind = RequestKind.Mechanic,
+                PickupLatitude = 30.0444,
+                PickupLongitude = 31.2357,
+                PickupAddress = "Zamalek, Cairo",
+                EstimateMinor = 22000,
+                QuoteMinor = 22000,
+                Status = RequestStatus.Working
+            };
+            db.ServiceRequests.Add(req);
+            var inv = new Invoice
+            {
+                Number = "INV-SWCH-" + Random.Shared.Next(10000, 99999),
+                RequestId = req.Id,
+                CustomerId = ownerId,
+                SubtotalMinor = 20000,
+                ServiceFeeMinor = 2000,
+                TotalMinor = 22000,
+                LinesJson = "[{\"label\":\"Service\",\"amountMinor\":20000}]",
+                Status = InvoiceStatus.Unpaid
+            };
+            db.Invoices.Add(inv);
+            await db.SaveChangesAsync();
+            requestId = req.Id;
+            invoiceId = inv.Id;
+        });
+
+        using var scope = host.Services.CreateScope();
+        var dbCtx = scope.ServiceProvider.GetRequiredService<IAppDbContext>();
+        var clock = scope.ServiceProvider.GetRequiredService<IClock>();
+        var fakeGateway = scope.ServiceProvider.GetRequiredService<IPaymentGateway>();
+        var notifier = scope.ServiceProvider.GetRequiredService<INotifier>();
+        var settings = scope.ServiceProvider.GetRequiredService<FixNGo.Application.Services.SettingsService>();
+        var stripeSvc = new FixNGo.Application.Services.PaymentService(
+            dbCtx, clock, fakeGateway, notifier, settings, new FakeStripeCheckoutGateway(clock));
+
+        // 1. Customer initially selects Cash -> pending provider confirmation, request stays Working
+        var cashPay = await stripeSvc.PayAsync(ownerId, invoiceId, new PayRequest(PaymentMethodType.Cash, IdempotencyKey: $"cash-sw-{invoiceId:N}"));
+        cashPay.Status.Should().Be(PaymentStatus.Pending);
+
+        // 2. Customer decides to pay online via Stripe instead before provider confirms cash
+        var intent = await stripeSvc.CreateStripeIntentAsync(ownerId, invoiceId);
+        var stripePay = await stripeSvc.ConfirmStripePaymentAsync(ownerId, invoiceId, new StripeConfirmRequest(PaymentIntentId: intent.PaymentIntentId));
+        stripePay.Status.Should().Be(PaymentStatus.Succeeded);
+        stripePay.Method.Should().Be(PaymentMethodType.Stripe);
+
+        await host.WithDb(async db =>
+        {
+            var inv = db.Invoices.First(x => x.Id == invoiceId);
+            inv.Status.Should().Be(InvoiceStatus.Paid);
+            inv.Method.Should().Be(PaymentMethodType.Stripe);
+            inv.CustomerCashConfirmed.Should().BeFalse();
+
+            var req = db.ServiceRequests.First(x => x.Id == requestId);
+            req.Status.Should().Be(RequestStatus.Completed);
+            req.CustomerCashConfirmed.Should().BeFalse();
+
+            var cashPayments = db.Payments.Where(p => p.RequestId == requestId && p.Method == PaymentMethodType.Cash).ToList();
+            cashPayments.Should().OnlyContain(p => p.Status == PaymentStatus.Failed);
+
+            var w = db.Wallets.First(x => x.UserId == mechanicId);
+            var afterBalance = db.WalletEntries.Where(e => e.WalletId == w.Id).Sum(e => e.AmountMinor);
+            (afterBalance - walletBefore).Should().Be(20000);
             await Task.CompletedTask;
         });
     }

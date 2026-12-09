@@ -79,6 +79,14 @@ export function resolveDeepLink(rawTarget, role) {
       return { code, params };
     }
     if (kind === 'request') {
+      if (extraParams.done === '1') {
+        const doneCode = effectiveRole === 'TowCaptain' ? 'T08' : effectiveRole === 'Mechanic' ? 'M13' : effectiveRole === 'Admin' ? 'AD01' : 'C15';
+        return { code: doneCode, params };
+      }
+      if (extraParams.collect === '1') {
+        const collectCode = effectiveRole === 'TowCaptain' ? 'T14' : effectiveRole === 'Mechanic' ? 'M12' : 'C14';
+        return { code: collectCode, params };
+      }
       const code = effectiveRole === 'TowCaptain' ? 'T04' : effectiveRole === 'Mechanic' ? 'M04' : effectiveRole === 'Admin' ? 'AD01' : 'C11';
       return { code, params };
     }
@@ -185,6 +193,10 @@ function readInitialRoute() {
   let incoming = '';
   try {
     incoming = window.location.hash || sessionStorage.getItem('fixngo.pendingHash') || '';
+    if (window.location.hash && window.location.search) {
+      const extraSearch = window.location.search.replace(/^\?+/, '');
+      if (extraSearch) incoming += (incoming.includes('?') ? '&' : '?') + extraSearch;
+    }
     if (incoming) sessionStorage.removeItem('fixngo.pendingHash');
   } catch {
     incoming = window.location.hash || '';

@@ -63,7 +63,8 @@ public static class Mappings
         r.AcceptedAt, r.CompletedAt,
         null, null, null, null,
         r.PendingProviderId, null, null, null, null, null, null, null,
-        r.CustomerConfirmDeadlineAt, r.CustomerRejectionCount, r.SearchExpiresAt, r.ServiceTypeId, null);
+        r.CustomerConfirmDeadlineAt, r.CustomerRejectionCount, r.SearchExpiresAt, r.ServiceTypeId, null,
+        r.CustomerCashConfirmed, null, null);
 
     public static RequestEventDto Event(RequestEvent e) => new(e.Status, e.Note, e.At);
 

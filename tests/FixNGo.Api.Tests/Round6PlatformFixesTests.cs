@@ -72,14 +72,40 @@ public sealed class Round6PlatformFixesTests(ApiTestHost host)
         updatedInv.LongOf("subtotalMinor").Should().Be(5000);
         updatedInv.LongOf("serviceFeeMinor").Should().Be(500);
 
-        // Customer pays by Cash -> immediately settles Paid AND credits Mechanic wallet by 5000 minor!
+        // Step 1: Customer selects Cash -> records Cash selection (Pending), notifies provider, does NOT settle or credit wallet yet!
         var (codePay, payBody) = await Http.Post(owner, $"/api/v1/payments/invoices/{updatedInv.GuidOf("id")}/pay",
             new { method = nameof(PaymentMethodType.Cash), idempotencyKey = $"cash-{requestId:N}" });
         codePay.Should().Be(HttpStatusCode.OK);
-        payBody.Text("status").Should().Be(nameof(PaymentStatus.Succeeded));
+        payBody.Text("status").Should().Be(nameof(PaymentStatus.Pending));
+
+        var (_, mechViewPending) = await Http.Get(mechanic, $"/api/v1/requests/{requestId}");
+        mechViewPending.Text("status").Should().Be(nameof(RequestStatus.AwaitingPayment));
+        mechViewPending.GetProperty("customerCashConfirmed").GetBoolean().Should().BeTrue();
+        mechViewPending.Text("invoiceMethod").Should().Be(nameof(PaymentMethodType.Cash));
+        mechViewPending.Text("invoiceStatus").Should().Be(nameof(InvoiceStatus.Unpaid));
+
+        var (_, walletStillBefore) = await Http.Get(mechanic, "/api/v1/payments/wallet");
+        walletStillBefore.GetProperty("balanceMinor").GetInt64().Should().Be(balanceBefore);
+
+        // Step 2: Unassigned provider or customer cannot confirm cash receipt
+        using var captain = host.Client(ApiTestHost.Captain);
+        (await Http.Post(owner, $"/api/v1/payments/requests/{requestId}/confirm-cash-received", new { })).Item1
+            .Should().Be(HttpStatusCode.Forbidden);
+        (await Http.Post(captain, $"/api/v1/payments/requests/{requestId}/confirm-cash-received", new { })).Item1
+            .Should().Be(HttpStatusCode.Forbidden);
+
+        // Step 3: Assigned Mechanic confirms receiving cash -> settles Paid, credits wallet +5000, and closes request (Completed) without requiring rating!
+        var (codeConfirm, confirmedInv) = await Http.Post(mechanic, $"/api/v1/payments/requests/{requestId}/confirm-cash-received",
+            new { collectedMinor = 5500L, note = "Cash received in hand" });
+        codeConfirm.Should().Be(HttpStatusCode.OK);
+        confirmedInv.Text("status").Should().Be(nameof(InvoiceStatus.Paid));
+        confirmedInv.Text("method").Should().Be(nameof(PaymentMethodType.Cash));
 
         var (_, walletAfter) = await Http.Get(mechanic, "/api/v1/payments/wallet");
         walletAfter.GetProperty("balanceMinor").GetInt64().Should().Be(balanceBefore + 5000);
+
+        var (_, closedReq) = await Http.Get(owner, $"/api/v1/requests/{requestId}");
+        closedReq.Text("status").Should().Be(nameof(RequestStatus.Completed));
     }
 
     [Fact]

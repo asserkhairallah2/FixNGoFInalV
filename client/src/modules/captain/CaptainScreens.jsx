@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Truck,
   MapPin,
@@ -33,7 +33,8 @@ import {
   useAcceptOffer,
   useDeclineOffer,
   useAdvanceStatus,
-  useInvoiceForRequest
+  useInvoiceForRequest,
+  useConfirmCashReceived
 } from '../../api/hooks.js';
 import {
   AppTopBar,
@@ -184,7 +185,7 @@ function screenForRequestStatus(status) {
     case 'AwaitingPayment':
       return 'T14';
     case 'Completed':
-      return 'T13';
+      return 'T08';
     default:
       return 'T04';
   }
@@ -640,6 +641,11 @@ export function T02Screen() {
           <p className={`text-[11px] ${colors.secondaryText}`}>
             {`${activeTrip.pickupAddress || '—'} → ${activeTrip.destinationAddress || (isAr ? 'الوجهة' : 'Destination')}`}
           </p>
+          {(activeTrip.customerCashConfirmed || activeTrip.invoiceMethod === 'Cash') && activeTrip.invoiceStatus !== 'Paid' && (
+            <p className="text-[11px] font-bold text-amber-500">
+              {isAr ? '💵 العميل اختار الدفع كاش — بانتظار تأكيدك لاستلام المبلغ' : '💵 Customer selected Cash — awaiting your receipt confirmation'}
+            </p>
+          )}
           <span className="inline-block text-[11px] font-bold text-[#E51C23]">
             {isAr ? 'متابعة الرحلة النشطة ←' : 'Continue Active Trip →'}
           </span>
@@ -1391,10 +1397,47 @@ export function T07Screen({ id }) {
   const colors = useColors();
   const { isAr, lang, t } = usePrefs();
   const nav = useNav();
+  const qc = useQueryClient();
   const { req } = useActiveTowRequest(id);
+  const invoiceQ = useInvoiceForRequest(req?.id);
   const centersQ = useCenters();
   const advanceM = useAdvanceStatus();
   const [error, setError] = useState('');
+  const sawUnpaidActiveRef = useRef(false);
+  const trackedReqIdRef = useRef(null);
+
+  const invoice = invoiceQ.data;
+  const isInvoicePaid = invoice?.status === 'Paid' || req?.invoiceStatus === 'Paid';
+  const effectiveMethod = invoice?.method || req?.invoiceMethod || req?.paymentMethod || null;
+  const isCashSelected =
+    !isInvoicePaid &&
+    Boolean(
+      invoice?.customerCashConfirmed ||
+      req?.customerCashConfirmed ||
+      invoice?.method === 'Cash' ||
+      req?.invoiceMethod === 'Cash'
+    );
+
+  useEffect(() => {
+    if (trackedReqIdRef.current !== req?.id) {
+      trackedReqIdRef.current = req?.id || null;
+      sawUnpaidActiveRef.current = false;
+    }
+    if (!req?.id) return;
+    if (req.status !== 'Completed' && !isInvoicePaid) {
+      sawUnpaidActiveRef.current = true;
+      return;
+    }
+    if (sawUnpaidActiveRef.current && (isInvoicePaid || req.status === 'Completed')) {
+      sawUnpaidActiveRef.current = false;
+      qc.invalidateQueries({ queryKey: k.requests });
+      qc.invalidateQueries({ queryKey: k.wallet });
+      qc.invalidateQueries({ queryKey: k.earnings });
+      qc.invalidateQueries({ queryKey: k.provider });
+      qc.invalidateQueries({ queryKey: k.providerHistory });
+      nav.replace('T08', { id: req.id, paidVia: effectiveMethod || 'Stripe' });
+    }
+  }, [req?.id, req?.status, isInvoicePaid, effectiveMethod, nav, qc]);
 
   const step = 5;
   const centers = Array.isArray(centersQ.data) ? centersQ.data : [];
@@ -1422,6 +1465,10 @@ export function T07Screen({ id }) {
       return;
     }
     try {
+      if (isInvoicePaid || req.status === 'Completed') {
+        nav.go('T08', { id: req.id, paidVia: effectiveMethod || 'Stripe' });
+        return;
+      }
       if (req.status === 'Arrived' || req.status === 'QuoteApproved') {
         await advanceM.mutateAsync({ id: req.id, status: 'Working' });
       }
@@ -1462,6 +1509,30 @@ export function T07Screen({ id }) {
           <div className="h-full bg-[#E51C23] rounded-full" style={{ width: `${(step / 7) * 100}%` }} />
         </div>
       </div>
+
+      {isInvoicePaid && (
+        <div className="p-3 rounded-2xl border border-emerald-500/40 bg-emerald-500/10 text-xs space-y-1">
+          <p className="font-extrabold text-emerald-500">
+            {isAr ? '✅ دفع العميل الفاتورة وأُغلقت الرحلة!' : '✅ Customer settled payment — Trip completed!'}
+          </p>
+          <p className={`text-[11px] ${colors.secondaryText}`}>
+            {isAr ? 'أُضيف صافي أرباحك إلى محفظتك وتم إغلاق الطلب تلقائياً.' : 'Net earnings were credited to your wallet and the request is closed.'}
+          </p>
+        </div>
+      )}
+
+      {!isInvoicePaid && isCashSelected && (
+        <div className="p-3 rounded-2xl border border-amber-500/40 bg-amber-500/10 text-xs space-y-1">
+          <p className="font-extrabold text-amber-500">
+            {isAr ? '💵 اختار العميل الدفع نقداً (كاش)' : '💵 Customer selected Cash payment'}
+          </p>
+          <p className={`text-[11px] ${colors.secondaryText}`}>
+            {isAr
+              ? 'سلّم المركبة في الوجهة ثم أكّد استلام المبلغ نقداً من الشاشة التالية لإغلاق الرحلة.'
+              : 'Complete drop-off, then confirm cash receipt on the next screen to close the trip.'}
+          </p>
+        </div>
+      )}
 
       <div className={`p-3.5 rounded-2xl border ${colors.border} ${colors.surface} space-y-2 text-xs`}>
         <div>
@@ -1566,6 +1637,19 @@ export function T08Screen({ id }) {
         </div>
       </div>
 
+      <div className="p-3.5 rounded-2xl border border-emerald-500/40 bg-emerald-500/10 text-xs space-y-1">
+        <p className="font-extrabold text-emerald-500">
+          {(invoiceQ.data?.method || req?.invoiceMethod || nav.route?.params?.paidVia) === 'Stripe'
+            ? (isAr ? '✅ دفع العميل عبر Stripe وتم إغلاق الرحلة بنجاح' : '✅ Customer paid via Stripe — Trip closed & completed')
+            : (isAr ? '✅ تم تأكيد استلام الدفعة وإغلاق الرحلة بنجاح' : '✅ Payment confirmed — Trip closed & completed')}
+        </p>
+        <p className={`text-[11px] ${colors.secondaryText}`}>
+          {isAr
+            ? 'انتهت العملية بالكامل وأُضيفت الأرباح لمحفظتك. التقييم أدناه اختياري.'
+            : 'The request is completely closed and earnings are in your wallet. Rating below is optional.'}
+        </p>
+      </div>
+
       <div className="grid grid-cols-3 gap-2 text-center">
         <div className={`p-2.5 rounded-xl border ${colors.border} ${colors.surface}`}>
           <p className={`text-xs font-extrabold ${colors.text}`}>
@@ -1609,7 +1693,7 @@ export function T08Screen({ id }) {
       {req?.customerId && (
         <div className={`p-3.5 rounded-2xl border ${colors.border} ${colors.surface} space-y-2 text-xs`}>
           <p className={`font-bold ${colors.text}`}>
-            {isAr ? `قيّم تعامل العميل (${req?.customerName || 'العميل'})` : `Rate Car Owner (${req?.customerName || 'Customer'})`}
+            {isAr ? `قيّم تعامل العميل (${req?.customerName || 'العميل'}) · اختياري` : `Rate Car Owner (${req?.customerName || 'Customer'}) · Optional`}
           </p>
           {custRated ? (
             <p className="text-emerald-500 font-bold">
@@ -1631,6 +1715,10 @@ export function T08Screen({ id }) {
           )}
         </div>
       )}
+
+      <PrimaryButton onClick={() => nav.go('T02')}>
+        {isAr ? 'تم · العودة للوحة الكابتن' : 'Done · Back to Dashboard'}
+      </PrimaryButton>
 
       <SecondaryButton onClick={() => nav.go('T11')}>
         {isAr ? 'مركز الرحلات' : 'Trips Hub'}
@@ -2344,20 +2432,54 @@ export function T14Screen({ id }) {
   const qc = useQueryClient();
   const { req } = useActiveTowRequest(id);
   const invoiceQ = useInvoiceForRequest(req?.id);
-  const advanceM = useAdvanceStatus();
+  const confirmCashReceivedM = useConfirmCashReceived();
 
-  const totalMinor = invoiceQ.data?.totalMinor ?? req?.quoteMinor ?? req?.estimateMinor ?? 0;
+  const invoice = invoiceQ.data;
+  const totalMinor = invoice?.totalMinor ?? req?.quoteMinor ?? req?.estimateMinor ?? 0;
   const breakdown = computeTowBreakdown(totalMinor);
+  const isInvoicePaid = invoice?.status === 'Paid' || req?.invoiceStatus === 'Paid';
+  const effectiveMethod = invoice?.method || req?.invoiceMethod || req?.paymentMethod || null;
+  const isCashSelected =
+    !isInvoicePaid &&
+    Boolean(
+      invoice?.customerCashConfirmed ||
+      req?.customerCashConfirmed ||
+      invoice?.method === 'Cash' ||
+      req?.invoiceMethod === 'Cash'
+    );
 
   const [checks, setChecks] = useState([false, false, false, false]);
   const [collectedAmount, setCollectedAmount] = useState('');
   const [error, setError] = useState('');
+  const sawUnpaidActiveRef = useRef(false);
+  const trackedReqIdRef = useRef(null);
 
   useEffect(() => {
     if (totalMinor > 0 && collectedAmount === '') {
       setCollectedAmount(String(totalMinor / 100));
     }
   }, [totalMinor, collectedAmount]);
+
+  useEffect(() => {
+    if (trackedReqIdRef.current !== req?.id) {
+      trackedReqIdRef.current = req?.id || null;
+      sawUnpaidActiveRef.current = false;
+    }
+    if (!req?.id) return;
+    if (req.status !== 'Completed' && !isInvoicePaid) {
+      sawUnpaidActiveRef.current = true;
+      return;
+    }
+    if (sawUnpaidActiveRef.current && (isInvoicePaid || req.status === 'Completed')) {
+      sawUnpaidActiveRef.current = false;
+      qc.invalidateQueries({ queryKey: k.earnings });
+      qc.invalidateQueries({ queryKey: k.wallet });
+      qc.invalidateQueries({ queryKey: k.provider });
+      qc.invalidateQueries({ queryKey: k.requests });
+      qc.invalidateQueries({ queryKey: k.providerHistory });
+      nav.replace('T08', { id: req.id, paidVia: effectiveMethod || 'Stripe' });
+    }
+  }, [req?.id, req?.status, isInvoicePaid, effectiveMethod, nav, qc]);
 
   const items = [
     isAr ? 'الونش متوقف على أرض مستوية وآمنة' : 'Flatbed parked on safe, level ground',
@@ -2370,34 +2492,29 @@ export function T14Screen({ id }) {
     setChecks((prev) => prev.map((v, i) => (i === idx ? !v : v)));
   };
 
-  const handleFinishTrip = async () => {
+  const handleConfirmCashAndFinish = async () => {
     setError('');
     if (!req?.id) {
       nav.go('T08');
       return;
     }
     try {
-      if (req.status === 'Working') {
-        await advanceM.mutateAsync({ id: req.id, status: 'AwaitingPayment' });
+      if (isInvoicePaid) {
+        nav.go('T08', { id: req.id, paidVia: effectiveMethod || 'Stripe' });
+        return;
       }
-      if (req.status !== 'Completed') {
-        await advanceM.mutateAsync({
-          id: req.id,
-          status: 'Completed',
-          note: collectedAmount ? `collected:${collectedAmount}` : 'completed'
-        });
-      }
-      await post(`/payments/invoices/request/${req.id}/ensure`, {}).catch(() => {});
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: k.earnings }),
-        qc.invalidateQueries({ queryKey: k.wallet }),
-        qc.invalidateQueries({ queryKey: k.provider }),
-        qc.invalidateQueries({ queryKey: k.requests }),
-        qc.invalidateQueries({ queryKey: k.providerHistory })
-      ]);
-      nav.go('T08', { id: req.id });
+      sawUnpaidActiveRef.current = false;
+      const parsedEgp = Number.parseFloat(String(collectedAmount || '0'));
+      const collectedMinor = Number.isFinite(parsedEgp) && parsedEgp > 0 ? Math.round(parsedEgp * 100) : totalMinor;
+      await confirmCashReceivedM.mutateAsync({
+        requestId: req.id,
+        invoiceId: invoice?.id,
+        collectedMinor,
+        note: collectedAmount ? `collected:${collectedAmount}` : null
+      });
+      nav.go('T08', { id: req.id, paidVia: 'Cash' });
     } catch (err) {
-      setError(err?.message || (isAr ? 'تعذر إنهاء الرحلة.' : 'Could not finish trip.'));
+      setError(err?.message || (isAr ? 'تعذر تأكيد استلام النقدية.' : 'Could not confirm cash receipt.'));
     }
   };
 
@@ -2419,9 +2536,66 @@ export function T14Screen({ id }) {
           }`}
         </p>
         <div className="pt-1">
-          <StatusBadge status="Online" text={isAr ? 'تم الوصول للوجهة' : 'Destination reached'} />
+          <StatusBadge
+            status={isInvoicePaid ? 'Completed' : 'Online'}
+            text={
+              isInvoicePaid
+                ? (isAr ? 'مكتمل · تم سداد الفاتورة' : 'Completed · Payment settled')
+                : (isAr ? 'تم الوصول للوجهة' : 'Destination reached')
+            }
+          />
         </div>
       </div>
+
+      {isInvoicePaid && (
+        <div
+          data-testid="provider-stripe-paid-banner"
+          className="p-3.5 rounded-2xl border border-emerald-500/40 bg-emerald-500/10 text-xs space-y-1"
+        >
+          <p className="font-extrabold text-emerald-500">
+            {effectiveMethod === 'Stripe'
+              ? (isAr ? '✅ تم السداد عبر Stripe وأُغلقت الرحلة!' : '✅ Customer paid via Stripe — Trip completed!')
+              : (isAr ? '✅ تم تأكيد سداد الفاتورة وإتمام الرحلة!' : '✅ Payment confirmed — Trip completed!')}
+          </p>
+          <p className={`text-[11px] ${colors.secondaryText}`}>
+            {isAr
+              ? 'أُضيف صافي أرباحك إلى محفظتك وتم إغلاق الطلب تلقائياً.'
+              : 'Your net earnings were credited to your wallet and the request is closed.'}
+          </p>
+        </div>
+      )}
+
+      {!isInvoicePaid && isCashSelected && (
+        <div
+          data-testid="provider-cash-selected-banner"
+          className="p-3.5 rounded-2xl border border-amber-500/40 bg-amber-500/10 text-xs space-y-1"
+        >
+          <p className="font-extrabold text-amber-500">
+            {isAr ? '💵 العميل اختار الدفع نقداً (كاش)' : '💵 Customer selected Cash payment'}
+          </p>
+          <p className={`text-[11px] ${colors.secondaryText}`}>
+            {isAr
+              ? `استلم مبلغ ${fmtMoney(breakdown.totalMinor, lang)} نقداً من العميل ثم اضغط تأكيد وصول النقدية أدناه لإغلاق الرحلة.`
+              : `Collect ${fmtMoney(breakdown.totalMinor, lang)} in cash from the customer, then confirm below that the cash reached you to close the trip.`}
+          </p>
+        </div>
+      )}
+
+      {!isInvoicePaid && !isCashSelected && (
+        <div
+          data-testid="provider-awaiting-payment-banner"
+          className={`p-3.5 rounded-2xl border ${colors.border} ${colors.surface} text-xs space-y-1`}
+        >
+          <p className={`font-extrabold ${colors.text}`}>
+            {isAr ? '⏳ بانتظار دفع العميل (Stripe أو كاش)' : '⏳ Waiting for customer payment (Stripe or Cash)'}
+          </p>
+          <p className={`text-[11px] ${colors.secondaryText}`}>
+            {isAr
+              ? 'إذا دفع العميل عبر Stripe ستُغلق الرحلة تلقائياً في اللحظة نفسها. وإذا اختار الكاش سيظهر لك هنا لتأكيد وصول المبلغ إليك.'
+              : 'If the customer pays via Stripe, this trip closes automatically in real time. Once they choose Cash, confirm receipt below.'}
+          </p>
+        </div>
+      )}
 
       <div className={`p-3 rounded-2xl border ${colors.border} ${colors.surface} space-y-2 text-xs`}>
         <p className={`font-bold ${colors.text}`}>
@@ -2452,7 +2626,17 @@ export function T14Screen({ id }) {
       </div>
 
       <div className={`p-3 rounded-2xl border ${colors.border} ${colors.surface} space-y-1.5 text-xs`}>
-        <p className={`font-bold ${colors.text}`}>{isAr ? 'تحصيل النقدية' : 'Collect cash'}</p>
+        <p className={`font-bold ${colors.text}`}>{isAr ? 'تفاصيل المستحقات' : 'Payment summary'}</p>
+        <div className="flex justify-between">
+          <span className={colors.secondaryText}>{isAr ? 'طريقة الدفع' : 'Payment method'}</span>
+          <span className={`font-bold ${colors.text}`}>
+            {isInvoicePaid
+              ? formatLabel(effectiveMethod || 'Paid', isAr)
+              : isCashSelected
+              ? (isAr ? 'نقداً (بانتظار تأكيدك للاستلام)' : 'Cash (Awaiting your confirmation)')
+              : (isAr ? 'بانتظار اختيار العميل' : 'Awaiting customer selection')}
+          </span>
+        </div>
         <div className="flex justify-between">
           <span className={colors.secondaryText}>{isAr ? 'التكلفة الأساسية' : 'Base fare'}</span>
           <span className={colors.text}>{fmtMoney(breakdown.baseMinor, lang)}</span>
@@ -2471,30 +2655,45 @@ export function T14Screen({ id }) {
           <span className={colors.text}>{isAr ? 'الإجمالي' : 'Total'}</span>
           <span className="text-[#E51C23]">{fmtMoney(breakdown.totalMinor, lang)}</span>
         </div>
-        <div className="pt-2">
-          <label className={`block text-[10px] mb-1 ${colors.secondaryText}`}>
-            {isAr ? 'المبلغ النقدي المحصل (ج.م)' : 'Collected cash amount (EGP)'}
-          </label>
-          <input
-            type="number"
-            step="0.01"
-            value={collectedAmount}
-            onChange={(e) => setCollectedAmount(e.target.value)}
-            data-testid="field-collectedAmount"
-            className={`w-full px-3 h-10 rounded-xl border ${colors.border} ${colors.inputBg} text-xs ${colors.text}`}
-          />
-        </div>
+        {!isInvoicePaid && (
+          <div className="pt-2">
+            <label className={`block text-[10px] mb-1 ${colors.secondaryText}`}>
+              {isAr ? 'المبلغ النقدي المحصل (ج.م)' : 'Collected cash amount (EGP)'}
+            </label>
+            <input
+              type="number"
+              step="0.01"
+              value={collectedAmount}
+              onChange={(e) => setCollectedAmount(e.target.value)}
+              data-testid="field-collectedAmount"
+              className={`w-full px-3 h-10 rounded-xl border ${colors.border} ${colors.inputBg} text-xs ${colors.text}`}
+            />
+          </div>
+        )}
       </div>
 
       {error && <p role="alert" className="text-xs text-rose-500">{error}</p>}
 
       <PrimaryButton
-        onClick={handleFinishTrip}
-        disabled={advanceM.isPending}
+        onClick={handleConfirmCashAndFinish}
+        disabled={confirmCashReceivedM.isPending || (!isInvoicePaid && !isCashSelected)}
         testId="screen-primary"
       >
-        {isAr ? 'إنهاء الرحلة' : 'Finish Trip'}
+        {isInvoicePaid
+          ? (isAr ? `عرض ملخص الرحلة المكتملة · (${fmtMoney(breakdown.totalMinor, lang)})` : `View Completed Trip Summary · (${fmtMoney(breakdown.totalMinor, lang)})`)
+          : isCashSelected
+          ? (isAr ? `تأكيد وصول النقدية وإنهاء الرحلة · ${fmtMoney(breakdown.totalMinor, lang)}` : `Confirm Cash Received & Finish Trip · ${fmtMoney(breakdown.totalMinor, lang)}`)
+          : (isAr ? 'بانتظار اختيار العميل للكاش أو الدفع عبر Stripe...' : 'Waiting for customer Cash selection or Stripe...')}
       </PrimaryButton>
+
+      {!isInvoicePaid && !isCashSelected && (
+        <SecondaryButton
+          onClick={handleConfirmCashAndFinish}
+          disabled={confirmCashReceivedM.isPending}
+        >
+          {isAr ? 'استلمت المبلغ كاش يدوياً؟ تأكيد استلام النقدية' : 'Received cash directly in person? Confirm receipt'}
+        </SecondaryButton>
+      )}
     </CaptainShell>
   );
 }

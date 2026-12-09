@@ -38,14 +38,14 @@ public static class StateMachines
         {
             [RequestStatus.Searching] = [RequestStatus.Offered, RequestStatus.NoProviders, RequestStatus.Cancelled],
             [RequestStatus.Offered] = [RequestStatus.Accepted, RequestStatus.Searching, RequestStatus.NoProviders, RequestStatus.Cancelled],
-            [RequestStatus.Accepted] = [RequestStatus.EnRoute, RequestStatus.Cancelled],
+            [RequestStatus.Accepted] = [RequestStatus.EnRoute, RequestStatus.Completed, RequestStatus.Cancelled],
             [RequestStatus.EnRoute] = [RequestStatus.Arrived, RequestStatus.Completed, RequestStatus.Cancelled],
             [RequestStatus.Arrived] = [RequestStatus.QuotePending, RequestStatus.Working, RequestStatus.Completed, RequestStatus.Cancelled],
-            [RequestStatus.QuotePending] = [RequestStatus.QuoteApproved, RequestStatus.Disputed, RequestStatus.Cancelled],
-            [RequestStatus.QuoteApproved] = [RequestStatus.Working, RequestStatus.Cancelled],
+            [RequestStatus.QuotePending] = [RequestStatus.QuoteApproved, RequestStatus.Disputed, RequestStatus.Completed, RequestStatus.Cancelled],
+            [RequestStatus.QuoteApproved] = [RequestStatus.Working, RequestStatus.Completed, RequestStatus.Cancelled],
             [RequestStatus.Working] = [RequestStatus.AwaitingPayment, RequestStatus.Completed, RequestStatus.Cancelled],
             [RequestStatus.AwaitingPayment] = [RequestStatus.Completed, RequestStatus.Cancelled, RequestStatus.Disputed],
-            [RequestStatus.Disputed] = [RequestStatus.QuotePending, RequestStatus.Cancelled],
+            [RequestStatus.Disputed] = [RequestStatus.QuotePending, RequestStatus.Completed, RequestStatus.Cancelled],
             [RequestStatus.Completed] = [],
             [RequestStatus.NoProviders] = [RequestStatus.Searching, RequestStatus.Cancelled],
             [RequestStatus.Cancelled] = []

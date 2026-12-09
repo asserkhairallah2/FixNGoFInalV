@@ -34,7 +34,14 @@ public sealed class ClientProtectionTagHelper : TagHelper
 
               try {
                 if (window.location.hash) {
-                  sessionStorage.setItem('fixngo.pendingHash', window.location.hash);
+                  var incomingHash = window.location.hash;
+                  if (window.location.search) {
+                    var extraSearch = window.location.search.replace(/^\?+/, '');
+                    if (extraSearch) {
+                      incomingHash += (incomingHash.indexOf('?') !== -1 ? '&' : '?') + extraSearch;
+                    }
+                  }
+                  sessionStorage.setItem('fixngo.pendingHash', incomingHash);
                 } else if (serverHint) {
                   sessionStorage.setItem('fixngo.pendingHash', serverHint);
                 } else if (window.location.pathname && window.location.pathname !== '/') {

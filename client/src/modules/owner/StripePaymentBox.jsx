@@ -53,7 +53,11 @@ function StripeCheckoutInnerForm({ invoiceId, reqId, totalMinor, onSettled, colo
           paymentIntentId: paymentIntent.id,
         });
         await qc.invalidateQueries({ queryKey: k.invoices });
-        if (reqId) await qc.invalidateQueries({ queryKey: ['invoices', 'request', reqId] });
+        if (reqId) {
+          await qc.invalidateQueries({ queryKey: ['invoices', 'request', reqId] });
+          await qc.invalidateQueries({ queryKey: ['requests', reqId] });
+        }
+        await qc.invalidateQueries({ queryKey: k.requests });
         await qc.invalidateQueries({ queryKey: k.wallet });
         onSettled?.(paymentIntent.id);
       }

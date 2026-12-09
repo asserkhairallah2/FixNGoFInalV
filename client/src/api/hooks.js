@@ -169,12 +169,52 @@ export function usePay(invoiceId) {
   const c = useQueryClient();
   return useMutation({
     mutationFn: (b) => post(`/payments/invoices/${invoiceId}/pay`, { method: 'Card', ...b, idempotencyKey: b.idempotencyKey || crypto.randomUUID() }),
-    onSuccess: () => { c.invalidateQueries({ queryKey: k.invoices }); c.invalidateQueries({ queryKey: k.wallet }); }
+    onSuccess: () => {
+      c.invalidateQueries({ queryKey: k.invoices });
+      c.invalidateQueries({ queryKey: ['invoices', 'request'] });
+      c.invalidateQueries({ queryKey: k.requests });
+      c.invalidateQueries({ queryKey: k.wallet });
+    }
   });
 }
 export function useConfirmCash(invoiceId) {
   const c = useQueryClient();
-  return useMutation({ mutationFn: () => post(`/payments/invoices/${invoiceId}/confirm-cash`, {}), onSuccess: () => c.invalidateQueries({ queryKey: k.invoices }) });
+  return useMutation({
+    mutationFn: () => post(`/payments/invoices/${invoiceId}/confirm-cash`, {}),
+    onSuccess: () => {
+      c.invalidateQueries({ queryKey: k.invoices });
+      c.invalidateQueries({ queryKey: ['invoices', 'request'] });
+      c.invalidateQueries({ queryKey: k.requests });
+    }
+  });
+}
+export function useConfirmCashReceived() {
+  const c = useQueryClient();
+  return useMutation({
+    mutationFn: ({ requestId, invoiceId, collectedMinor, note }) =>
+      requestId
+        ? post(`/payments/requests/${requestId}/confirm-cash-received`, {
+            collectedMinor: collectedMinor ?? null,
+            note: note ?? null
+          })
+        : post(`/payments/invoices/${invoiceId}/confirm-cash-received`, {
+            collectedMinor: collectedMinor ?? null,
+            note: note ?? null
+          }),
+    onSuccess: (_, vars) => {
+      c.invalidateQueries({ queryKey: k.invoices });
+      c.invalidateQueries({ queryKey: ['invoices', 'request'] });
+      if (vars?.requestId) {
+        c.invalidateQueries({ queryKey: ['invoices', 'request', vars.requestId] });
+        c.invalidateQueries({ queryKey: ['requests', vars.requestId] });
+      }
+      c.invalidateQueries({ queryKey: k.requests });
+      c.invalidateQueries({ queryKey: k.wallet });
+      c.invalidateQueries({ queryKey: k.earnings });
+      c.invalidateQueries({ queryKey: k.provider });
+      c.invalidateQueries({ queryKey: k.providerHistory });
+    }
+  });
 }
 export function useWithdraw() {
   const c = useQueryClient();

@@ -41,7 +41,8 @@ public sealed record RequestDto(
     int? PendingProviderJobs = null, double? PendingProviderDistanceKm = null,
     int? PendingProviderEtaMinutes = null, long? PendingProviderPriceMinor = null,
     DateTime? CustomerConfirmDeadlineAt = null, int CustomerRejectionCount = 0,
-    DateTime? SearchExpiresAt = null, Guid? ServiceTypeId = null, string? ServiceTypeKey = null);
+    DateTime? SearchExpiresAt = null, Guid? ServiceTypeId = null, string? ServiceTypeKey = null,
+    bool CustomerCashConfirmed = false, InvoiceStatus? InvoiceStatus = null, PaymentMethodType? InvoiceMethod = null);
 public sealed record RequestEventDto(RequestStatus Status, string? Note, DateTime At);
 public sealed record CancelRequestRequest(string ReasonKey, string? Note = null);
 public sealed record StatusRequest(RequestStatus Status, string? Note = null);
@@ -78,6 +79,7 @@ public sealed record PayRequest(PaymentMethodType Method, Guid? PaymentMethodId 
 public sealed record PaymentDto(Guid Id, long AmountMinor, PaymentMethodType Method, PaymentStatus Status, string? FailureReason, DateTime? SettledAt);
 public sealed record InvoiceDto(Guid Id, string Number, long SubtotalMinor, long ServiceFeeMinor, long TotalMinor,
     InvoiceStatus Status, PaymentMethodType? Method, string? LinesJson, DateTime IssuedAt, bool CustomerCashConfirmed);
+public sealed record ConfirmCashReceivedRequest(long? CollectedMinor = null, string? Note = null);
 public sealed record WalletDto(Guid Id, long BalanceMinor, IReadOnlyList<WalletEntryDto> Entries);
 public sealed record WalletEntryDto(Guid Id, WalletEntryType Type, long AmountMinor, string Reference, DateTime At);
 public sealed record AddBankAccountRequest(string HolderName, string BankCode, string Iban, bool IsDefault = true);
