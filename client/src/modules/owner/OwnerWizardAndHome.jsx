@@ -6,7 +6,7 @@ import {
   AppTopBar, Card, SectionHeader, StatusBadge, Chip, PrimaryButton, SecondaryButton,
   InputField, SelectField, ToggleSwitch, EmptyState, Banner, Divider, Avatar,
   StarRating, MapView, BottomSheet, Skeleton, Toast, egp, formatLabel, pluralCount, FormValidationProvider,
-  reverseGeocodeCoords, searchGeoPlaces, computeDrivingRoute
+  reverseGeocodeCoords, searchGeoPlaces, computeDrivingRoute, acquireSmartGpsPosition
 } from '../../ui/kit.jsx';
 
 function useColors() {
@@ -46,7 +46,7 @@ function useActiveRequest(params) {
   const { data: requests = [], isLoading: listLoading } = useRequests();
   const explicitId = params?.id || params?.requestId || flow?.requestId || null;
   const targetId = explicitId ||
-    requests.find((r) => !['Completed', 'Cancelled'].includes(r.status))?.id ||
+    requests.find((r) => !['Completed', 'Cancelled', 'NoProviders'].includes(r.status) && r.invoiceStatus !== 'Paid')?.id ||
     requests[0]?.id;
   const single = useRequest(targetId);
   const req = single.data || requests.find((r) => r.id === targetId) || (!explicitId ? requests[0] : null) || null;
@@ -57,7 +57,7 @@ function useActiveRequest(params) {
 function findDuplicateActiveRequest(requests, vehicleId, serviceTypeId) {
   if (!Array.isArray(requests) || !serviceTypeId) return null;
   return requests.find((r) => {
-    if (['Completed', 'Cancelled', 'NoProviders'].includes(String(r.status || ''))) return false;
+    if (['Completed', 'Cancelled', 'NoProviders'].includes(String(r.status || '')) || r.invoiceStatus === 'Paid') return false;
     if (r.serviceTypeId !== serviceTypeId) return false;
     if (vehicleId) return r.vehicleId === vehicleId;
     return !r.vehicleId;
@@ -273,7 +273,7 @@ function HomeScreen() {
 
   const serviceTypes = bootstrap?.serviceTypes || [];
   const primaryVehicle = vehicles.find((v) => v.isPrimary) || vehicles[0] || null;
-  const activeReq = requests.find((r) => !['Completed', 'Cancelled'].includes(r.status)) || null;
+  const activeReq = requests.find((r) => !['Completed', 'Cancelled', 'NoProviders'].includes(r.status) && r.invoiceStatus !== 'Paid') || null;
   const nextBooking = bookings.find((b) => ['Pending', 'Confirmed', 'InProgress'].includes(b.status)) || null;
   const firstName = (user?.fullName || t('Driver', 'سائق')).split(' ')[0];
   const unreadCount = unread?.count ?? 0;
@@ -1508,24 +1508,25 @@ function RequestDetailsScreen({ defaultKind = 'Tow', params }) {
     setGpsLoading(true);
     setErr('');
     try {
-      const pos = await new Promise((resolve, reject) => {
-        if (typeof navigator === 'undefined' || !navigator.geolocation) {
-          reject(new Error('Geolocation unavailable'));
-          return;
-        }
-        navigator.geolocation.getCurrentPosition(resolve, reject, { enableHighAccuracy: true, timeout: 5000 });
-      });
-      const lat = Number(pos.coords.latitude.toFixed(5));
-      const lng = Number(pos.coords.longitude.toFixed(5));
+      const { lat, lng } = await acquireSmartGpsPosition();
       const geo = await reverseGeocodeCoords(lat, lng);
       const addr = geo?.address || `${lat}, ${lng}`;
       setPickupAddress(addr);
       updateFlow({ pickupLatitude: lat, pickupLongitude: lng, pickupAddress: addr });
-    } catch {
-      const fallback = await reverseGeocodeCoords(defaultPickLat, defaultPickLon);
-      const addr = fallback?.address || 'Tahrir Square, Downtown, Cairo';
-      setPickupAddress(addr);
-      updateFlow({ pickupLatitude: defaultPickLat, pickupLongitude: defaultPickLon, pickupAddress: addr });
+    } catch (gpsErr) {
+      if (gpsErr?.gpsCode === 'PERMISSION_DENIED') {
+        setErr(
+          t(
+            'Browser location access is blocked. Allow Location from the lock icon next to the URL, or open the map picker to drop a pin.',
+            'صلاحية الموقع مغلقة في المتصفح. فعّل الموقع من أيقونة القفل بجانب الرابط، أو افتح الخريطة لتحديد الموقع يدوياً.'
+          )
+        );
+      } else {
+        const fallback = await reverseGeocodeCoords(defaultPickLat, defaultPickLon);
+        const addr = fallback?.address || 'Tahrir Square, Downtown, Cairo';
+        setPickupAddress(addr);
+        updateFlow({ pickupLatitude: defaultPickLat, pickupLongitude: defaultPickLon, pickupAddress: addr });
+      }
     } finally {
       setGpsLoading(false);
     }
@@ -2065,9 +2066,9 @@ export function C25() {
     let active = true;
     const timer = setTimeout(() => {
       searchGeoPlaces(q).then((res) => {
-        if (active) setSuggestions(res.slice(0, 4));
+        if (active) setSuggestions(res.slice(0, 5));
       });
-    }, 350);
+    }, 300);
     return () => {
       active = false;
       clearTimeout(timer);
@@ -2093,18 +2094,27 @@ export function C25() {
     setGpsBusy(true);
     setErr('');
     try {
-      const pos = await new Promise((resolve, reject) => {
-        if (typeof navigator === 'undefined' || !navigator.geolocation) {
-          reject(new Error('Geolocation unavailable'));
-          return;
-        }
-        navigator.geolocation.getCurrentPosition(resolve, reject, { enableHighAccuracy: true, timeout: 5000 });
-      });
-      const lat = Number(pos.coords.latitude.toFixed(5));
-      const lng = Number(pos.coords.longitude.toFixed(5));
+      const { lat, lng } = await acquireSmartGpsPosition();
       await handleMapPick({ lat, lng });
-    } catch {
-      await handleMapPick({ lat: 30.0444, lng: 31.2357 });
+    } catch (gpsErr) {
+      if (gpsErr?.gpsCode === 'PERMISSION_DENIED') {
+        setErr(
+          t(
+            'Location permission is blocked in your browser. Enable Location from the lock icon next to the URL, or tap/drag directly on the map.',
+            'صلاحية الموقع مغلقة في المتصفح. فعّل الموقع من أيقونة القفل بجانب الرابط، أو اضغط واسحب الدبوس مباشرة على الخريطة.'
+          )
+        );
+      } else {
+        if (!pin) {
+          await handleMapPick({ lat: 30.0444, lng: 31.2357 });
+        }
+        setErr(
+          t(
+            'Could not read device GPS signal — drag the red pin or tap your exact street on the map.',
+            'تعذر التقاط إشارة GPS للجهاز — اسحب الدبوس الأحمر أو اضغط على شارعك مباشرة على الخريطة.'
+          )
+        );
+      }
     } finally {
       setGpsBusy(false);
     }
@@ -2164,7 +2174,7 @@ export function C25() {
           {suggestions.length > 0 && (
             <div className="mb-3 space-y-1.5">
               <div className="text-[10px] font-bold uppercase tracking-wider" style={{ color: c.accent }}>
-                {t('Google Maps Search Results', 'نتائج بحث خرائط جوجل')}
+                {t('Live Map Search Results', 'نتائج البحث على الخريطة')}
               </div>
               {suggestions.map((sItem, i) => (
                 <button

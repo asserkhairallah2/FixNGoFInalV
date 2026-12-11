@@ -359,33 +359,132 @@ function isLocalLoopbackHost() {
 
 export function loadGoogleMapsSdk() {
   if (typeof window === 'undefined' || isLocalLoopbackHost()) return Promise.resolve(null);
-  if (window.google?.maps?.Map) return Promise.resolve(window.google.maps);
-  if (_gmapsPromise) return _gmapsPromise;
-
   const key = readServerBootstrapMapsKey();
   if (!key) return Promise.resolve(null);
 
+  try {
+    if (window.__fixngoMapsAuthFailed || window.sessionStorage?.getItem('fixngo_gmaps_denied') === key) {
+      window.__fixngoMapsAuthFailed = true;
+      return Promise.resolve(null);
+    }
+  } catch { /* ignore storage access errors */ }
+
+  if (window.google?.maps?.Map && !window.__fixngoMapsAuthFailed) {
+    return Promise.resolve(window.google.maps);
+  }
+  if (_gmapsPromise) return _gmapsPromise;
+
   _gmapsPromise = new Promise((resolve) => {
+    const markAuthFailed = () => {
+      window.__fixngoMapsAuthFailed = true;
+      try { window.sessionStorage?.setItem('fixngo_gmaps_denied', key); } catch { /* ignore */ }
+      window.dispatchEvent(new CustomEvent('fixngo:gmaps-auth-failed'));
+      resolve(null);
+    };
+    window.gm_authFailure = markAuthFailed;
+
     const existing = document.querySelector('script[data-fixngo-gmaps]');
     if (existing) {
-      existing.addEventListener('load', () => resolve(window.google?.maps ?? null));
+      existing.addEventListener('load', () => resolve(window.__fixngoMapsAuthFailed ? null : (window.google?.maps ?? null)));
       existing.addEventListener('error', () => resolve(null));
       return;
     }
-    window.gm_authFailure = () => {
-      window.__fixngoMapsAuthFailed = true;
-      resolve(null);
-    };
     const script = document.createElement('script');
     script.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(key)}&libraries=places,geometry&v=weekly`;
     script.async = true;
     script.defer = true;
     script.dataset.fixngoGmaps = '1';
-    script.onload = () => resolve(window.google?.maps ?? null);
+    script.onload = () => resolve(window.__fixngoMapsAuthFailed ? null : (window.google?.maps ?? null));
     script.onerror = () => resolve(null);
     document.head.appendChild(script);
   });
   return _gmapsPromise;
+}
+
+export async function acquireSmartGpsPosition({ highAccuracyTimeoutMs = 7000, lowAccuracyTimeoutMs = 8000 } = {}) {
+  if (typeof window !== 'undefined' && window.isSecureContext === false) {
+    const insecureErr = new Error('Geolocation requires HTTPS');
+    insecureErr.gpsCode = 'INSECURE_CONTEXT';
+    throw insecureErr;
+  }
+  if (typeof navigator === 'undefined' || !navigator.geolocation) {
+    const unavailErr = new Error('Geolocation unavailable');
+    unavailErr.gpsCode = 'UNAVAILABLE';
+    throw unavailErr;
+  }
+
+  const runAttempt = (options) =>
+    new Promise((resolve, reject) => {
+      navigator.geolocation.getCurrentPosition(resolve, reject, options);
+    });
+
+  try {
+    const pos = await runAttempt({
+      enableHighAccuracy: true,
+      timeout: highAccuracyTimeoutMs,
+      maximumAge: 30000
+    });
+    return {
+      lat: Number(pos.coords.latitude.toFixed(5)),
+      lng: Number(pos.coords.longitude.toFixed(5)),
+      accuracy: pos.coords.accuracy
+    };
+  } catch (firstErr) {
+    if (firstErr?.code === 1) {
+      const denied = new Error('Location permission denied');
+      denied.gpsCode = 'PERMISSION_DENIED';
+      throw denied;
+    }
+    try {
+      const fallbackPos = await runAttempt({
+        enableHighAccuracy: false,
+        timeout: lowAccuracyTimeoutMs,
+        maximumAge: 300000
+      });
+      return {
+        lat: Number(fallbackPos.coords.latitude.toFixed(5)),
+        lng: Number(fallbackPos.coords.longitude.toFixed(5)),
+        accuracy: fallbackPos.coords.accuracy
+      };
+    } catch (secondErr) {
+      const failed = new Error(secondErr?.message || 'Unable to acquire GPS fix');
+      failed.gpsCode = secondErr?.code === 1 ? 'PERMISSION_DENIED' : 'POSITION_UNAVAILABLE';
+      throw failed;
+    }
+  }
+}
+
+function decodeEncodedPolyline(encoded) {
+  if (!encoded || typeof encoded !== 'string') return [];
+  const points = [];
+  let idx = 0;
+  let lat = 0;
+  let lng = 0;
+  while (idx < encoded.length) {
+    let shift = 0;
+    let result = 0;
+    let byte = 0;
+    do {
+      byte = encoded.charCodeAt(idx++) - 63;
+      result |= (byte & 0x1f) << shift;
+      shift += 5;
+    } while (byte >= 0x20 && idx <= encoded.length);
+    const dlat = (result & 1) !== 0 ? ~(result >> 1) : (result >> 1);
+    lat += dlat;
+
+    shift = 0;
+    result = 0;
+    do {
+      byte = encoded.charCodeAt(idx++) - 63;
+      result |= (byte & 0x1f) << shift;
+      shift += 5;
+    } while (byte >= 0x20 && idx <= encoded.length);
+    const dlng = (result & 1) !== 0 ? ~(result >> 1) : (result >> 1);
+    lng += dlng;
+
+    points.push([lat * 1e-5, lng * 1e-5]);
+  }
+  return points;
 }
 
 export async function reverseGeocodeCoords(lat, lng) {
@@ -406,7 +505,7 @@ export async function reverseGeocodeCoords(lat, lng) {
           longitude: Number(lng)
         };
       }
-    } catch { /* fall through to backend Places API */ }
+    } catch { /* fall through to backend Places / OSM API */ }
   }
   try {
     return await apiGet(`/lookups/reverse-geocode?lat=${encodeURIComponent(lat)}&lng=${encodeURIComponent(lng)}`);
@@ -451,28 +550,245 @@ const DARK_MAP_STYLES = [
   { featureType: 'poi', stylers: [{ visibility: 'off' }] }
 ];
 
-// ---- Map (live Google Map on allowed domains + instant interactive fallback) ----
+const OSM_PRIMARY_TILES = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+const OSM_FALLBACK_TILES = 'https://a.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png';
+
+// ---- Map (resilient live Leaflet street map + verified Google Maps upgrade when healthy) ----
 export function MapView({ label, subtitle, mode = 'route', height, markers = [], pin = null, onPick, interactive = false, encodedPolyline = null }) {
   const c = useColors(); const { isDark, isAr } = usePrefs();
   const canPick = Boolean(onPick) || interactive;
-  const mapHostRef = useRef(null);
-  const mapInstanceRef = useRef(null);
-  const mapOverlaysRef = useRef([]);
+  const gmapsHostRef = useRef(null);
+  const gmapsInstanceRef = useRef(null);
+  const gmapsOverlaysRef = useRef([]);
+  const leafletHostRef = useRef(null);
+  const leafletModuleRef = useRef(null);
+  const leafletMapRef = useRef(null);
+  const leafletTilesRef = useRef(null);
+  const leafletLayerGroupRef = useRef(null);
   const onPickRef = useRef(onPick);
   onPickRef.current = onPick;
-  const [liveMapReady, setLiveMapReady] = useState(false);
+
+  const [leafletReady, setLeafletReady] = useState(false);
+  const [gmapsReady, setGmapsReady] = useState(false);
+  const liveMapReady = leafletReady || gmapsReady;
 
   const pickupCoord = pin || markers[0] || null;
   const providerCoord = markers.length > 1 ? markers[1] : null;
   const centerLat = Number(pickupCoord?.lat ?? providerCoord?.lat ?? 30.0444);
   const centerLng = Number(pickupCoord?.lng ?? pickupCoord?.lon ?? providerCoord?.lng ?? providerCoord?.lon ?? 31.2357);
 
+  // 1) Initialize resilient Leaflet live street map immediately on mount
   useEffect(() => {
+    if (typeof window === 'undefined' || /jsdom/i.test(window.navigator?.userAgent ?? '')) return undefined;
     let cancelled = false;
+    let resizeObserver = null;
+    let invalidateTimer = null;
+
+    import('leaflet')
+      .then((mod) => {
+        const L = mod?.default ?? mod;
+        if (cancelled || !L?.map || !leafletHostRef.current || leafletMapRef.current) return;
+        leafletModuleRef.current = L;
+
+        const initLat = Number.isFinite(centerLat) ? centerLat : 30.0444;
+        const initLng = Number.isFinite(centerLng) ? centerLng : 31.2357;
+
+        const lmap = L.map(leafletHostRef.current, {
+          center: [initLat, initLng],
+          zoom: 14,
+          zoomControl: false,
+          attributionControl: true
+        });
+        L.control.zoom({ position: 'topright' }).addTo(lmap);
+        if (lmap.attributionControl) {
+          lmap.attributionControl.setPrefix(false);
+        }
+
+        let loadedAnyTile = false;
+        let tileErrCount = 0;
+        const tileLayer = L.tileLayer(OSM_PRIMARY_TILES, {
+          maxZoom: 19,
+          attribution: '&copy; OpenStreetMap'
+        });
+        tileLayer.on('tileload', () => {
+          loadedAnyTile = true;
+        });
+        tileLayer.on('tileerror', () => {
+          tileErrCount += 1;
+          if (!loadedAnyTile && tileErrCount >= 3 && tileLayer._url !== OSM_FALLBACK_TILES) {
+            tileLayer.setUrl(OSM_FALLBACK_TILES);
+          }
+        });
+        tileLayer.addTo(lmap);
+
+        const overlayGroup = L.layerGroup().addTo(lmap);
+        lmap.on('click', (ev) => {
+          if (!onPickRef.current || !ev?.latlng) return;
+          onPickRef.current({
+            lat: Number(ev.latlng.lat.toFixed(6)),
+            lng: Number(ev.latlng.lng.toFixed(6))
+          });
+        });
+
+        leafletMapRef.current = lmap;
+        leafletTilesRef.current = tileLayer;
+        leafletLayerGroupRef.current = overlayGroup;
+        setLeafletReady(true);
+
+        invalidateTimer = window.setTimeout(() => {
+          try { lmap.invalidateSize(); } catch { /* ignore */ }
+        }, 120);
+
+        if (typeof ResizeObserver !== 'undefined' && leafletHostRef.current) {
+          resizeObserver = new ResizeObserver(() => {
+            try { lmap.invalidateSize(); } catch { /* ignore */ }
+          });
+          resizeObserver.observe(leafletHostRef.current);
+        }
+      })
+      .catch(() => {
+        /* keep built-in vector fallback if dynamic chunk fails */
+      });
+
+    return () => {
+      cancelled = true;
+      if (invalidateTimer) window.clearTimeout(invalidateTimer);
+      if (resizeObserver) resizeObserver.disconnect();
+      if (leafletMapRef.current) {
+        try { leafletMapRef.current.remove(); } catch { /* ignore */ }
+        leafletMapRef.current = null;
+        leafletTilesRef.current = null;
+        leafletLayerGroupRef.current = null;
+      }
+    };
+  }, []);
+
+  // Dark mode uses scoped CSS filter on .leaflet-tile-pane so official zero-key OpenStreetMap tiles work in both themes
+
+  // Sync Leaflet markers, draggable pickup pin, and route polylines
+  useEffect(() => {
+    const L = leafletModuleRef.current;
+    const lmap = leafletMapRef.current;
+    const group = leafletLayerGroupRef.current;
+    if (!leafletReady || !L || !lmap || !group) return;
+
+    group.clearLayers();
+
+    const validPickup = pickupCoord && Number.isFinite(Number(pickupCoord.lat)) && Number.isFinite(Number(pickupCoord.lng ?? pickupCoord.lon))
+      ? { lat: Number(pickupCoord.lat), lng: Number(pickupCoord.lng ?? pickupCoord.lon) }
+      : null;
+    const validProvider = providerCoord && Number.isFinite(Number(providerCoord.lat)) && Number.isFinite(Number(providerCoord.lng ?? providerCoord.lon))
+      ? { lat: Number(providerCoord.lat), lng: Number(providerCoord.lng ?? providerCoord.lon) }
+      : null;
+
+    if (validPickup) {
+      const pinIcon = L.divIcon({
+        className: 'fixngo-custom-pin',
+        iconSize: [30, 30],
+        iconAnchor: [15, 15],
+        html: `<div style="width:26px;height:26px;margin:2px;border-radius:9999px;background:#E51C23;border:2.5px solid #FFFFFF;box-shadow:0 4px 12px rgba(229,28,35,0.45);display:flex;align-items:center;justify-content:center;color:#FFFFFF;">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg>
+        </div>`
+      });
+      const marker = L.marker([validPickup.lat, validPickup.lng], {
+        icon: pinIcon,
+        draggable: Boolean(onPickRef.current)
+      });
+      if (onPickRef.current) {
+        marker.on('dragend', () => {
+          const ll = marker.getLatLng();
+          if (ll && onPickRef.current) {
+            onPickRef.current({
+              lat: Number(ll.lat.toFixed(6)),
+              lng: Number(ll.lng.toFixed(6))
+            });
+          }
+        });
+      }
+      group.addLayer(marker);
+    }
+
+    if (validProvider && !canPick && mode !== 'pin') {
+      const provIcon = L.divIcon({
+        className: 'fixngo-provider-pin',
+        iconSize: [28, 28],
+        iconAnchor: [14, 14],
+        html: `<div style="width:24px;height:24px;margin:2px;border-radius:9999px;background:#0F172A;border:2px solid #FFFFFF;box-shadow:0 4px 10px rgba(15,23,42,0.45);display:flex;align-items:center;justify-content:center;color:#FFFFFF;">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="3 11 22 2 13 21 11 13 3 11"/></svg>
+        </div>`
+      });
+      group.addLayer(L.marker([validProvider.lat, validProvider.lng], { icon: provIcon }));
+    }
+
+    const decodedPts = encodedPolyline ? decodeEncodedPolyline(encodedPolyline) : [];
+    if (decodedPts.length >= 2) {
+      group.addLayer(
+        L.polyline(decodedPts, {
+          color: '#E51C23',
+          weight: 4,
+          opacity: 0.92
+        })
+      );
+    } else if (validPickup && validProvider && mode === 'route') {
+      group.addLayer(
+        L.polyline(
+          [
+            [validProvider.lat, validProvider.lng],
+            [validPickup.lat, validPickup.lng]
+          ],
+          {
+            color: '#E51C23',
+            weight: 3.5,
+            opacity: 0.9,
+            dashArray: '6 5'
+          }
+        )
+      );
+    }
+
+    if (validPickup && validProvider && !canPick) {
+      try {
+        lmap.fitBounds(
+          [
+            [validPickup.lat, validPickup.lng],
+            [validProvider.lat, validProvider.lng]
+          ],
+          { padding: [26, 26], maxZoom: 15 }
+        );
+      } catch { /* ignore bounds error */ }
+    } else if (validPickup) {
+      try {
+        lmap.panTo([validPickup.lat, validPickup.lng], { animate: true });
+      } catch { /* ignore */ }
+    }
+  }, [leafletReady, pickupCoord?.lat, pickupCoord?.lng, pickupCoord?.lon, providerCoord?.lat, providerCoord?.lng, providerCoord?.lon, canPick, mode, encodedPolyline]);
+
+  // 2) Optional Google Maps upgrade: remains completely hidden unless tiles verify with zero auth errors
+  useEffect(() => {
+    if (typeof window === 'undefined' || /jsdom/i.test(window.navigator?.userAgent ?? '')) return undefined;
+    let cancelled = false;
+    let errObserver = null;
+
+    const handleAuthFailure = () => {
+      setGmapsReady(false);
+    };
+    window.addEventListener('fixngo:gmaps-auth-failed', handleAuthFailure);
+
     loadGoogleMapsSdk().then((gmaps) => {
-      if (cancelled || !gmaps?.Map || !mapHostRef.current || window.__fixngoMapsAuthFailed) return;
-      if (!mapInstanceRef.current) {
-        const map = new gmaps.Map(mapHostRef.current, {
+      if (cancelled || !gmaps?.Map || !gmapsHostRef.current || window.__fixngoMapsAuthFailed) return;
+
+      if (typeof MutationObserver !== 'undefined') {
+        errObserver = new MutationObserver(() => {
+          if (gmapsHostRef.current?.querySelector('.gm-err-container, .gm-err-content')) {
+            window.__fixngoMapsAuthFailed = true;
+            setGmapsReady(false);
+          }
+        });
+        errObserver.observe(gmapsHostRef.current, { childList: true, subtree: true });
+      }
+
+      if (!gmapsInstanceRef.current) {
+        const map = new gmaps.Map(gmapsHostRef.current, {
           center: { lat: Number.isFinite(centerLat) ? centerLat : 30.0444, lng: Number.isFinite(centerLng) ? centerLng : 31.2357 },
           zoom: 14,
           disableDefaultUI: true,
@@ -488,21 +804,34 @@ export function MapView({ label, subtitle, mode = 'route', height, markers = [],
             lng: Number(ev.latLng.lng().toFixed(6))
           });
         });
-        mapInstanceRef.current = map;
+        gmaps.event.addListenerOnce(map, 'tilesloaded', () => {
+          if (cancelled || window.__fixngoMapsAuthFailed) return;
+          if (gmapsHostRef.current?.querySelector('.gm-err-container, .gm-err-content')) {
+            window.__fixngoMapsAuthFailed = true;
+            setGmapsReady(false);
+            return;
+          }
+          setGmapsReady(true);
+        });
+        gmapsInstanceRef.current = map;
       }
-      setLiveMapReady(true);
     });
-    return () => { cancelled = true; };
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener('fixngo:gmaps-auth-failed', handleAuthFailure);
+      if (errObserver) errObserver.disconnect();
+    };
   }, []);
 
   useEffect(() => {
-    const map = mapInstanceRef.current;
+    const map = gmapsInstanceRef.current;
     const gmaps = typeof window !== 'undefined' ? window.google?.maps : null;
-    if (!liveMapReady || !map || !gmaps) return;
+    if (!gmapsReady || !map || !gmaps || window.__fixngoMapsAuthFailed) return;
     map.setOptions({ styles: isDark ? DARK_MAP_STYLES : [] });
 
-    mapOverlaysRef.current.forEach((o) => o?.setMap?.(null));
-    mapOverlaysRef.current = [];
+    gmapsOverlaysRef.current.forEach((o) => o?.setMap?.(null));
+    gmapsOverlaysRef.current = [];
 
     const validPickup = pickupCoord && Number.isFinite(Number(pickupCoord.lat)) && Number.isFinite(Number(pickupCoord.lng ?? pickupCoord.lon))
       ? { lat: Number(pickupCoord.lat), lng: Number(pickupCoord.lng ?? pickupCoord.lon) }
@@ -515,6 +844,7 @@ export function MapView({ label, subtitle, mode = 'route', height, markers = [],
       const m = new gmaps.Marker({
         position: validPickup,
         map,
+        draggable: Boolean(onPickRef.current),
         icon: {
           path: gmaps.SymbolPath.CIRCLE,
           scale: 8,
@@ -524,7 +854,16 @@ export function MapView({ label, subtitle, mode = 'route', height, markers = [],
           strokeWeight: 2.5
         }
       });
-      mapOverlaysRef.current.push(m);
+      if (onPickRef.current) {
+        m.addListener('dragend', (ev) => {
+          if (!ev?.latLng || !onPickRef.current) return;
+          onPickRef.current({
+            lat: Number(ev.latLng.lat().toFixed(6)),
+            lng: Number(ev.latLng.lng().toFixed(6))
+          });
+        });
+      }
+      gmapsOverlaysRef.current.push(m);
     }
 
     if (validProvider && !canPick && mode !== 'pin') {
@@ -540,7 +879,7 @@ export function MapView({ label, subtitle, mode = 'route', height, markers = [],
           strokeWeight: 2
         }
       });
-      mapOverlaysRef.current.push(pm);
+      gmapsOverlaysRef.current.push(pm);
     }
 
     if (encodedPolyline && gmaps.geometry?.encoding) {
@@ -554,7 +893,7 @@ export function MapView({ label, subtitle, mode = 'route', height, markers = [],
           strokeWeight: 4,
           map
         });
-        mapOverlaysRef.current.push(line);
+        gmapsOverlaysRef.current.push(line);
       } catch { /* ignore invalid polyline */ }
     } else if (validPickup && validProvider && mode === 'route') {
       const line = new gmaps.Polyline({
@@ -565,7 +904,7 @@ export function MapView({ label, subtitle, mode = 'route', height, markers = [],
         strokeWeight: 3.5,
         map
       });
-      mapOverlaysRef.current.push(line);
+      gmapsOverlaysRef.current.push(line);
     }
 
     if (validPickup && validProvider && !canPick) {
@@ -576,9 +915,9 @@ export function MapView({ label, subtitle, mode = 'route', height, markers = [],
     } else if (validPickup) {
       map.panTo(validPickup);
     }
-  }, [liveMapReady, isDark, pickupCoord?.lat, pickupCoord?.lng, pickupCoord?.lon, providerCoord?.lat, providerCoord?.lng, providerCoord?.lon, canPick, mode, encodedPolyline]);
+  }, [gmapsReady, isDark, pickupCoord?.lat, pickupCoord?.lng, pickupCoord?.lon, providerCoord?.lat, providerCoord?.lng, providerCoord?.lon, canPick, mode, encodedPolyline]);
 
-  // Project Cairo-region coordinates (~29.95..30.15 lat, ~31.10..31.55 lng) onto [16..84]% box for instant fallback.
+  // Project Cairo-region coordinates (~29.95..30.15 lat, ~31.10..31.55 lng) onto [16..84]% box for offline/jsdom fallback.
   const project = (lat, lng, fallbackX, fallbackY) => {
     if (typeof lat !== 'number' || typeof lng !== 'number' || Number.isNaN(lat) || Number.isNaN(lng)) {
       return { x: fallbackX, y: fallbackY };
@@ -612,8 +951,16 @@ export function MapView({ label, subtitle, mode = 'route', height, markers = [],
       style={height ? { height } : undefined}
       className={`relative w-full ${height ? '' : 'h-36'} rounded-2xl overflow-hidden border ${c.border} ${isDark ? 'bg-[#0D1017]' : 'bg-[#F1F5F9]'} ${canPick ? 'cursor-crosshair select-none' : ''}`}
       data-testid="map-view"
+      data-interactive-map="1"
     >
-      <div ref={mapHostRef} className={`absolute inset-0 w-full h-full ${liveMapReady ? 'opacity-100 z-0' : 'opacity-0 pointer-events-none'}`} />
+      <div
+        ref={leafletHostRef}
+        className={`fixngo-leaflet-host absolute inset-0 w-full h-full ${leafletReady && !gmapsReady ? 'opacity-100 z-0' : 'opacity-0 pointer-events-none'}`}
+      />
+      <div
+        ref={gmapsHostRef}
+        className={`absolute inset-0 w-full h-full ${gmapsReady ? 'opacity-100 z-0' : 'opacity-0 pointer-events-none'}`}
+      />
       {!liveMapReady && (
         <>
           <div className="absolute inset-0 opacity-20" style={{ backgroundImage: 'linear-gradient(to right, #64748B 1px, transparent 1px), linear-gradient(to bottom, #64748B 1px, transparent 1px)', backgroundSize: '26px 26px' }} />
@@ -641,15 +988,15 @@ export function MapView({ label, subtitle, mode = 'route', height, markers = [],
           <MapPin size={13} />
         </div>
       ) : null}
-      {subtitle && <div className="absolute z-10 top-2 left-3 right-3 truncate text-[9px] font-bold uppercase tracking-wider text-slate-400 pointer-events-none drop-shadow">{subtitle}</div>}
+      {subtitle && <div className="absolute z-10 top-2 left-3 right-12 truncate text-[9px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-300 pointer-events-none drop-shadow">{subtitle}</div>}
       {canPick && !pickupCoord && (
-        <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none">
-          <span className="px-3 py-1 rounded-full bg-black/75 text-white text-[10px] font-semibold">
-            {isAr ? 'اضغط على الخريطة لتحديد الموقع' : 'Tap anywhere on the map to drop pin'}
+        <div className="absolute inset-x-0 top-2.5 z-10 flex items-center justify-center pointer-events-none">
+          <span className="px-3 py-1 rounded-full bg-black/75 text-white text-[10px] font-semibold shadow">
+            {isAr ? 'اضغط على الخريطة أو اسحب الدبوس لتحديد الموقع' : 'Tap anywhere on the map to drop pin'}
           </span>
         </div>
       )}
-      {label && <div className="absolute z-10 bottom-2 left-3 max-w-[85%] truncate px-2 py-0.5 rounded-lg bg-black/80 text-white text-[10px] font-semibold flex items-center gap-1 pointer-events-none"><Navigation size={10} className="text-[#E51C23] shrink-0" /><span className="truncate">{label}</span></div>}
+      {label && <div className="absolute z-10 bottom-2 left-2.5 max-w-[66%] truncate px-2 py-0.5 rounded-lg bg-black/80 text-white text-[10px] font-semibold flex items-center gap-1 pointer-events-none"><Navigation size={10} className="text-[#E51C23] shrink-0" /><span className="truncate">{label}</span></div>}
     </div>
   );
 }

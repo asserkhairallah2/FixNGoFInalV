@@ -29,9 +29,88 @@ public static class DatabaseSetup
         else if (!await db.ServiceTypes.AnyAsync(ct)) await ReferenceSeeder.SeedAsync(db, ct);
 
         await Persistence.DummyDataConsistencySync.SynchronizeIfDummyAsync(db, ct);
+        await ReconcilePaidRequestsAsync(db, ct);
 
         var count = await db.Users.CountAsync(ct);
         return (created, count);
+    }
+
+    /// <summary>
+    /// Self-heals any historical ServiceRequest whose linked Invoice is already Paid
+    /// (e.g. settled via Stripe before auto-completion was introduced) so it never remains stuck in AwaitingPayment.
+    /// </summary>
+    public static async Task<int> ReconcilePaidRequestsAsync(AppDbContext db, CancellationToken ct = default)
+    {
+        var paidReqPairs = await (
+            from r in db.ServiceRequests
+            join i in db.Invoices on r.Id equals i.RequestId
+            where i.Status == InvoiceStatus.Paid
+                  && r.AssignedProviderId != null
+                  && r.Status != RequestStatus.Completed
+                  && r.Status != RequestStatus.Cancelled
+                  && r.Status != RequestStatus.Searching
+                  && r.Status != RequestStatus.Offered
+                  && r.Status != RequestStatus.NoProviders
+            select new { Request = r, Invoice = i }
+        ).ToListAsync(ct);
+
+        if (paidReqPairs.Count == 0) return 0;
+
+        foreach (var pair in paidReqPairs)
+        {
+            var r = pair.Request;
+            var inv = pair.Invoice;
+            var providerId = r.AssignedProviderId!.Value;
+
+            var alreadyLoggedComplete = await db.RequestEvents.AnyAsync(
+                e => e.RequestId == r.Id && e.Status == RequestStatus.Completed, ct);
+
+            r.Status = RequestStatus.Completed;
+            r.CompletedAt ??= inv.IssuedAt;
+            r.PaymentMethod ??= inv.Method;
+
+            if (!alreadyLoggedComplete)
+            {
+                var prof = await db.ProviderProfiles.FirstOrDefaultAsync(p => p.UserId == providerId, ct);
+                if (prof is not null) prof.CompletedJobs++;
+
+                db.RequestEvents.Add(new RequestEvent
+                {
+                    RequestId = r.Id,
+                    Status = RequestStatus.Completed,
+                    Note = "payment.reconciled.settled",
+                    ActorId = r.CustomerId,
+                    At = r.CompletedAt ?? DateTime.UtcNow
+                });
+            }
+
+            if (inv.SubtotalMinor > 0)
+            {
+                var wallet = await db.Wallets.FirstOrDefaultAsync(w => w.UserId == providerId, ct);
+                if (wallet is null)
+                {
+                    wallet = new Wallet { UserId = providerId };
+                    db.Wallets.Add(wallet);
+                    await db.SaveChangesAsync(ct);
+                }
+                var hasCredit = await db.WalletEntries.AnyAsync(
+                    e => e.WalletId == wallet.Id && e.Type == WalletEntryType.JobEarning && e.Reference == inv.Number, ct);
+                if (!hasCredit)
+                {
+                    db.WalletEntries.Add(new WalletEntry
+                    {
+                        WalletId = wallet.Id,
+                        Type = WalletEntryType.JobEarning,
+                        AmountMinor = inv.SubtotalMinor,
+                        Reference = inv.Number,
+                        At = r.CompletedAt ?? DateTime.UtcNow
+                    });
+                }
+            }
+        }
+
+        await db.SaveChangesAsync(ct);
+        return paidReqPairs.Count;
     }
 
     private static async Task EnsureSchemaUpgradesAsync(SqliteConnection conn, CancellationToken ct)

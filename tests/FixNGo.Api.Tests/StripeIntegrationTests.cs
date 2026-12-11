@@ -337,4 +337,98 @@ public sealed class StripeIntegrationTests(ApiTestHost host)
             if (File.Exists(tmpHtpasswd)) File.Delete(tmpHtpasswd);
         }
     }
+
+    [Fact]
+    public async Task Legacy_PaidInvoice_Stuck_In_AwaitingPayment_SelfHeals_To_Completed_On_Startup_And_ReadThrough()
+    {
+        var mechanicId = host.Id(ApiTestHost.Mechanic);
+        var ownerId = host.Id(ApiTestHost.Owner);
+        Guid startupReqId = Guid.Empty;
+        Guid readReqId = Guid.Empty;
+
+        await host.WithDb(async db =>
+        {
+            var st = db.ServiceTypes.First(s => s.Kind == RequestKind.Mechanic);
+            var paidAt = DateTime.UtcNow.AddDays(-2);
+
+            var r1 = new ServiceRequest
+            {
+                Code = "MR-HEAL1-" + Random.Shared.Next(1000, 9999),
+                CustomerId = ownerId,
+                AssignedProviderId = mechanicId,
+                ServiceTypeId = st.Id,
+                Kind = RequestKind.Mechanic,
+                PickupLatitude = 30.0381,
+                PickupLongitude = 31.0124,
+                PickupAddress = "26th of July Corridor, Sheikh Zayed",
+                EstimateMinor = 20000,
+                QuoteMinor = 20000,
+                PaymentMethod = PaymentMethodType.Stripe,
+                Status = RequestStatus.AwaitingPayment
+            };
+            var i1 = new Invoice
+            {
+                Number = "INV-HEAL1-" + Random.Shared.Next(10000, 99999),
+                RequestId = r1.Id,
+                CustomerId = ownerId,
+                SubtotalMinor = 15000,
+                ServiceFeeMinor = 5000,
+                TotalMinor = 20000,
+                LinesJson = "[{\"label\":\"Service\",\"amountMinor\":15000}]",
+                Method = PaymentMethodType.Stripe,
+                Status = InvoiceStatus.Paid,
+                IssuedAt = paidAt
+            };
+
+            var r2 = new ServiceRequest
+            {
+                Code = "MR-HEAL2-" + Random.Shared.Next(1000, 9999),
+                CustomerId = ownerId,
+                AssignedProviderId = mechanicId,
+                ServiceTypeId = st.Id,
+                Kind = RequestKind.Mechanic,
+                PickupLatitude = 30.0444,
+                PickupLongitude = 31.2357,
+                PickupAddress = "Downtown Cairo",
+                EstimateMinor = 25000,
+                QuoteMinor = 25000,
+                PaymentMethod = PaymentMethodType.Stripe,
+                Status = RequestStatus.AwaitingPayment
+            };
+            db.ServiceRequests.AddRange(r1, r2);
+            db.Invoices.Add(i1);
+            await db.SaveChangesAsync();
+            startupReqId = r1.Id;
+            readReqId = r2.Id;
+
+            var healed = await FixNGo.Infrastructure.DatabaseSetup.ReconcilePaidRequestsAsync((FixNGo.Infrastructure.AppDbContext)db);
+            healed.Should().BeGreaterOrEqualTo(1);
+            var reloaded1 = db.ServiceRequests.First(x => x.Id == startupReqId);
+            reloaded1.Status.Should().Be(RequestStatus.Completed);
+            reloaded1.CompletedAt.Should().NotBeNull();
+
+            // Now mark r2's invoice Paid after startup to verify runtime read-through self-healing on GET /api/v1/requests
+            db.Invoices.Add(new Invoice
+            {
+                Number = "INV-HEAL2-" + Random.Shared.Next(10000, 99999),
+                RequestId = r2.Id,
+                CustomerId = ownerId,
+                SubtotalMinor = 20000,
+                ServiceFeeMinor = 5000,
+                TotalMinor = 25000,
+                LinesJson = "[{\"label\":\"Service\",\"amountMinor\":20000}]",
+                Method = PaymentMethodType.Stripe,
+                Status = InvoiceStatus.Paid,
+                IssuedAt = paidAt
+            });
+            await db.SaveChangesAsync();
+        });
+
+        using var ownerClient = host.Client(ApiTestHost.Owner);
+        var (codeList, listJson) = await Http.Get(ownerClient, "/api/v1/requests");
+        codeList.Should().Be(HttpStatusCode.OK);
+        var r2Json = listJson.EnumerateArray().First(x => x.GuidOf("id") == readReqId);
+        r2Json.Text("status").Should().Be("Completed");
+        r2Json.Text("invoiceStatus").Should().Be("Paid");
+    }
 }

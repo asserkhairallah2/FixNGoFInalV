@@ -175,7 +175,7 @@ function useActiveRequest(id) {
       if (match) return match;
     }
     return (
-      all.find((r) => !['Completed', 'Cancelled', 'NoProviders'].includes(r.status)) ||
+      all.find((r) => !['Completed', 'Cancelled', 'NoProviders'].includes(r.status) && r.invoiceStatus !== 'Paid') ||
       all[0] ||
       null
     );
@@ -442,7 +442,8 @@ export function M02Screen() {
       (r) =>
         r.assignedProviderId &&
         String(r.assignedProviderId) === String(user?.id) &&
-        !['Completed', 'Cancelled', 'NoProviders', 'Searching', 'Offered'].includes(String(r.status))
+        !['Completed', 'Cancelled', 'NoProviders', 'Searching', 'Offered'].includes(String(r.status)) &&
+        r.invoiceStatus !== 'Paid'
     ) || null;
 
   const completedJobs = earnings?.completedJobs ?? provider?.completedJobs ?? 0;
@@ -2475,9 +2476,10 @@ export function M10Screen() {
     (r) =>
       r.assignedProviderId &&
       String(r.assignedProviderId) === String(user?.id) &&
-      !['Completed', 'Cancelled', 'NoProviders', 'Searching', 'Offered'].includes(String(r.status))
+      !['Completed', 'Cancelled', 'NoProviders', 'Searching', 'Offered'].includes(String(r.status)) &&
+      r.invoiceStatus !== 'Paid'
   );
-  const completedJobs = requests.filter((r) => r.status === 'Completed');
+  const completedJobs = requests.filter((r) => r.status === 'Completed' || r.invoiceStatus === 'Paid');
 
   return (
     <MechanicShell code="M10">

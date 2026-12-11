@@ -163,7 +163,7 @@ function useActiveTowRequest(id) {
       if (found) return found;
     }
     const active = list.find(
-      (r) => !['Completed', 'Cancelled', 'NoProviders'].includes(String(r.status))
+      (r) => !['Completed', 'Cancelled', 'NoProviders'].includes(String(r.status)) && r.invoiceStatus !== 'Paid'
     );
     return active || list[0] || null;
   }, [id, reqQuery.data, list]);
@@ -409,7 +409,8 @@ export function T02Screen() {
     (r) =>
       r.assignedProviderId &&
       String(r.assignedProviderId) === String(user?.id) &&
-      !['Completed', 'Cancelled', 'NoProviders', 'Searching', 'Offered'].includes(String(r.status))
+      !['Completed', 'Cancelled', 'NoProviders', 'Searching', 'Offered'].includes(String(r.status)) &&
+      r.invoiceStatus !== 'Paid'
   );
 
   const handleQuickAccept = async (targetOffer, e) => {
@@ -2051,10 +2052,11 @@ export function T11Screen() {
     (r) =>
       r.assignedProviderId &&
       String(r.assignedProviderId) === String(user?.id) &&
-      !['Completed', 'Cancelled', 'NoProviders', 'Searching', 'Offered'].includes(String(r.status))
+      !['Completed', 'Cancelled', 'NoProviders', 'Searching', 'Offered'].includes(String(r.status)) &&
+      r.invoiceStatus !== 'Paid'
   );
   const recentTrips = trips.filter((r) =>
-    ['Completed', 'Cancelled'].includes(String(r.status))
+    ['Completed', 'Cancelled'].includes(String(r.status)) || r.invoiceStatus === 'Paid'
   );
 
   const displayName = provider?.fullName || user?.fullName || (isAr ? 'الكابتن' : 'Captain');

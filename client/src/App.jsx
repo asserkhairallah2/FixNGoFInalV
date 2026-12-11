@@ -233,8 +233,8 @@ function usePhoneInteractions(stageRef, frameRef, cursorRef, isOpen) {
       updateCursorPos(e.clientX, e.clientY, e.target);
       cursor.classList.add('press');
 
-      // Allow range sliders to drag natively
-      if (e.target?.closest?.('input[type="range"]')) return;
+      // Allow range sliders and live interactive maps to drag/pan natively
+      if (e.target?.closest?.('input[type="range"], [data-interactive-map="1"], .leaflet-container, .gm-style')) return;
 
       stopMomentum();
       downTarget = e.target;

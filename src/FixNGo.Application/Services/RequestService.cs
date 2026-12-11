@@ -266,6 +266,22 @@ public sealed class RequestService(
             .GroupBy(i => i.RequestId!.Value)
             .ToDictionary(g => g.Key, g => g.OrderByDescending(x => x.IssuedAt).First());
 
+        var healedAny = false;
+        foreach (var r in list)
+        {
+            if (r.AssignedProviderId is not null
+                && r.Status is not (RequestStatus.Completed or RequestStatus.Cancelled or RequestStatus.Searching or RequestStatus.Offered or RequestStatus.NoProviders)
+                && invoicesByReq.TryGetValue(r.Id, out var paidInv)
+                && paidInv.Status == InvoiceStatus.Paid)
+            {
+                r.Status = RequestStatus.Completed;
+                r.CompletedAt ??= clock.UtcNow;
+                r.PaymentMethod ??= paidInv.Method;
+                healedAny = true;
+            }
+        }
+        if (healedAny) await db.SaveChangesAsync(ct);
+
         return list.Select(r =>
         {
             var dto = Mappings.Request(r);
@@ -485,6 +501,21 @@ public sealed class RequestService(
             .FirstOrDefaultAsync(ct);
         if (inv is not null)
         {
+            if (inv.Status == InvoiceStatus.Paid
+                && r.AssignedProviderId is not null
+                && r.Status is not (RequestStatus.Completed or RequestStatus.Cancelled or RequestStatus.Searching or RequestStatus.Offered or RequestStatus.NoProviders))
+            {
+                r.Status = RequestStatus.Completed;
+                r.CompletedAt ??= clock.UtcNow;
+                r.PaymentMethod ??= inv.Method;
+                await db.SaveChangesAsync(ct);
+                dto = Mappings.Request(r);
+                if (r.ServiceTypeId is Guid stId2)
+                {
+                    var stKey2 = await db.ServiceTypes.Where(s => s.Id == stId2).Select(s => s.Key).FirstOrDefaultAsync(ct);
+                    if (stKey2 is not null) dto = dto with { ServiceTypeKey = stKey2 };
+                }
+            }
             dto = dto with
             {
                 CustomerCashConfirmed = r.CustomerCashConfirmed || inv.CustomerCashConfirmed,

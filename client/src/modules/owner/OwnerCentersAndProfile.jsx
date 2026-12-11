@@ -1281,9 +1281,10 @@ export function C20() {
   const [filter, setFilter] = useState('all');
 
   const filtered = requests.filter((r) => {
-    if (filter === 'completed') return r.status === 'Completed';
+    const isCompleted = r.status === 'Completed' || r.invoiceStatus === 'Paid';
+    if (filter === 'completed') return isCompleted;
     if (filter === 'cancelled') return r.status === 'Cancelled';
-    if (filter === 'active') return !['Completed', 'Cancelled'].includes(r.status);
+    if (filter === 'active') return !isCompleted && !['Cancelled', 'NoProviders'].includes(r.status);
     return true;
   });
 

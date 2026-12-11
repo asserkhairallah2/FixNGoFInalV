@@ -1,3 +1,4 @@
+@import 'leaflet/dist/leaflet.css';
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
@@ -245,3 +246,63 @@ body.dark, .dark body {
 }
 .btn-primary:disabled { opacity: .55; cursor: not-allowed; }
 .btn-primary:hover:not(:disabled) { background: #B7151A; }
+
+/* Scoped Leaflet map overrides inside phone cards (fixes Leaflet 1.9.4 #9065 plus-lighter whiteout in Chromium + Tailwind Preflight) */
+.fixngo-leaflet-host.leaflet-container {
+  position: absolute !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  isolation: isolate;
+  z-index: 0 !important;
+  background: #e5e7eb;
+  font-family: Inter, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  touch-action: none;
+}
+.dark .fixngo-leaflet-host.leaflet-container {
+  background: #0f172a;
+}
+.dark .fixngo-leaflet-host .leaflet-tile-pane {
+  filter: invert(92%) hue-rotate(180deg) brightness(95%) contrast(92%);
+}
+.leaflet-container img.leaflet-tile,
+.fixngo-leaflet-host img.leaflet-tile {
+  mix-blend-mode: normal !important;
+  max-width: none !important;
+  max-height: none !important;
+}
+.fixngo-leaflet-host .leaflet-control-zoom {
+  border: none !important;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.22) !important;
+  border-radius: 10px !important;
+  overflow: hidden;
+  margin-top: 8px !important;
+  margin-right: 8px !important;
+}
+.fixngo-leaflet-host .leaflet-control-zoom a {
+  width: 26px !important;
+  height: 26px !important;
+  line-height: 26px !important;
+  font-size: 15px !important;
+  font-weight: 700 !important;
+  background: rgba(255, 255, 255, 0.94) !important;
+  color: #0f172a !important;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.28) !important;
+}
+.dark .fixngo-leaflet-host .leaflet-control-zoom a {
+  background: rgba(15, 23, 42, 0.92) !important;
+  color: #f8fafc !important;
+  border-bottom-color: rgba(148, 163, 184, 0.22) !important;
+}
+.fixngo-leaflet-host .leaflet-control-attribution {
+  font-size: 8px !important;
+  line-height: 1.2 !important;
+  padding: 1px 5px !important;
+  border-radius: 6px 0 0 0 !important;
+  background: rgba(15, 23, 42, 0.55) !important;
+  color: rgba(248, 250, 252, 0.8) !important;
+}
+.fixngo-leaflet-host .leaflet-control-attribution a {
+  color: rgba(248, 250, 252, 0.92) !important;
+  text-decoration: none !important;
+}
